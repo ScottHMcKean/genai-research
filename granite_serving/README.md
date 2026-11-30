@@ -44,7 +44,7 @@ Unity Catalog has no dedicated model card object, so the card is split by who ne
 - **UC descriptions.** The registered model describes the family. Each version description holds the card
   summary plus the latest load-test table. This is what Catalog Explorer and `MlflowClient` show.
 - **UC tags.** Structured fields you can filter on: `base_model`, `hf_revision`, `license`, `gpu`,
-  `max_model_len`, `validation_status`, and `loadtest.*`.
+  `max_model_len`, `validation_status`, and `loadtest_*`.
 
 Load-test results arrive after registration, so they only go into the descriptions and tags. They are
 also logged as metrics on the version's MLflow LoggedModel.

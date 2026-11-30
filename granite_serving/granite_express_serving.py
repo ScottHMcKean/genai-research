@@ -24,14 +24,20 @@
 # MAGIC   [custom LLM serving](https://learn.microsoft.com/en-us/azure/databricks/machine-learning/model-serving/serve-custom-llms#choose-a-gpu).
 # MAGIC   On AWS, set `WORKLOAD_TYPE` to `GPU_XLARGE` (H100) instead.
 # MAGIC - The **Custom LLM Serving for Databricks Model Serving** preview is enabled (workspace **Previews** page).
-# MAGIC - Run this notebook on **AI Runtime** (serverless GPU) with the **AI v6** environment (vLLM 0.24, MLflow 3.13,
-# MAGIC   databricks-sdk 0.122). Models must be logged from AI Runtime; a CPU-logged model fails to start on a GPU endpoint.
+# MAGIC - Run this notebook on **AI Runtime** (serverless GPU) with the **Standard v6** environment. The next cell installs
+# MAGIC   pinned vLLM, transformers, and MLflow versions (the same pins as Databricks' Standard v6 starter notebooks).
+# MAGIC   Models must be logged from AI Runtime; a CPU-logged model fails to start on a GPU endpoint.
 # MAGIC - An **H100** notebook can smoke-test all three models locally. An **A10** (24 GB) notebook can only test the 3B,
 # MAGIC   so the notebook skips the local test for models that don't fit (it still logs and deploys them).
 # MAGIC - `CREATE MODEL` on the target Unity Catalog schema.
 # MAGIC
 # MAGIC > **Cost:** each endpoint holds a dedicated A100 while it runs. Custom LLM endpoints don't autoscale, and this
 # MAGIC > notebook turns scale-to-zero off. Run the **Clean up** cell when you're done.
+
+# COMMAND ----------
+
+# MAGIC %pip install -q vllm==0.28.0 transformers==5.17.0 mlflow==3.13.0 openai==2.37.0 hf_transfer==0.1.9 tabulate
+# MAGIC %restart_python
 
 # COMMAND ----------
 
@@ -42,7 +48,7 @@
 
 dbutils.widgets.text("catalog", "main", "UC catalog")
 dbutils.widgets.text("schema", "granite", "UC schema")
-dbutils.widgets.multiselect("models", "3b", ["3b", "8b", "30b"], "Models to deploy")
+dbutils.widgets.multiselect("models", "3b", ["3b", "8b", "30b", "30b-fp8"], "Models to deploy")
 dbutils.widgets.dropdown("run_deploy", "true", ["true", "false"], "A+B: deploy + model card")
 dbutils.widgets.dropdown("run_load_test", "true", ["true", "false"], "C: load test")
 dbutils.widgets.text("endpoint_prefix", "granite-4-2", "Endpoint name prefix")
@@ -85,10 +91,13 @@ class GraniteSpec:
     max_num_seqs: int
     gpu_memory_utilization: float
     benchmarks: dict = field(default_factory=dict)
+    precision: str = "bf16"          # "bf16" or "fp8" (IBM's compressed-tensors FP8 checkpoint)
+    benchmarks_source: str = "IBM's Granite 4.2 model card"
 
     @property
     def weights_gb(self) -> float:
-        return self.params_b * 2  # bf16 = 2 bytes / parameter (approximate)
+        bytes_per_param = 1 if self.precision == "fp8" else 2  # approximate; FP8 keeps lm_head in bf16
+        return self.params_b * bytes_per_param
 
     @property
     def kv_bytes_per_token(self) -> int:
@@ -100,7 +109,7 @@ class GraniteSpec:
 
     @property
     def uc_name(self) -> str:
-        return f"{CATALOG}.{SCHEMA}.granite_4_2_{self.key}"
+        return f"{CATALOG}.{SCHEMA}.granite_4_2_{self.key.replace('-', '_')}"
 
     @property
     def endpoint(self) -> str:
@@ -123,7 +132,27 @@ MODELS = {
                        max_model_len=16384, max_num_seqs=32, gpu_memory_utilization=0.92,
                        benchmarks={"MMLU-Pro": 77.60, "GPQA": 66.41, "BFCL v4": 61.39,
                                    "IFBench (prompt)": 77.17, "RULER 128K": 81.38}),
+    # IBM's official FP8 checkpoint (compressed-tensors: per-channel FP8 weights, dynamic per-token FP8
+    # activations, lm_head in bf16), ~30 GB. A100 has no FP8 tensor cores, so vLLM runs it as FP8 weights
+    # with 16-bit compute (Marlin W8A16): half the weight memory, ~40 GiB left for KV cache.
+    # IBM publishes no FP8 benchmarks; the bf16 scores are shown for reference only.
+    "30b-fp8": GraniteSpec("30b-fp8", "ibm-granite/granite-4.2-30b-fp8", 29.0, 64, 8, 128,
+                           max_model_len=32768, max_num_seqs=64, gpu_memory_utilization=0.92,
+                           precision="fp8",
+                           benchmarks={"MMLU-Pro": 77.60, "GPQA": 66.41, "BFCL v4": 61.39,
+                                       "IFBench (prompt)": 77.17, "RULER 128K": 81.38},
+                           benchmarks_source="IBM's bf16 Granite 4.2 30B model card (FP8 not evaluated by IBM)"),
 }
+
+# Fail fast on Unity Catalog permissions, before installing models or downloading weights.
+from databricks.sdk import WorkspaceClient as _WC
+from databricks.sdk.errors import AlreadyExists, ResourceAlreadyExists
+
+for k in SELECTED:
+    try:
+        _WC().registered_models.create(catalog_name=CATALOG, schema_name=SCHEMA, name=MODELS[k].uc_name.split(".")[-1])
+    except (AlreadyExists, ResourceAlreadyExists):
+        pass
 
 for k in SELECTED:
     s = MODELS[k]
@@ -137,8 +166,15 @@ for k in SELECTED:
 # MAGIC
 # MAGIC ### A1. The vLLM command
 # MAGIC
-# MAGIC The same command runs in the notebook (port 3080) and on the endpoint (port 8080). Granite 4.2 thinks by
-# MAGIC default; IBM ships a `granite_thinking_parser.py` reasoning-parser plugin in each repo, which needs vLLM ≥ 0.20.
+# MAGIC The same command runs in the notebook (port 3080) and on the endpoint (port 8080).
+# MAGIC
+# MAGIC - `VLLM_USE_FLASHINFER_SAMPLER=0`: FlashInfer's sampler fails at startup on serverless GPU, so use PyTorch's.
+# MAGIC - Granite 4.2 thinks by default. Requests turn it off with `chat_template_kwargs: {"enable_thinking": false}`.
+# MAGIC   Don't set `--default-chat-template-kwargs` to change the default: it changes the prompt but not the reasoning
+# MAGIC   parser, so a plain request comes back with the answer in `reasoning_content` and an empty `content`.
+# MAGIC - IBM ships a `granite_thinking_parser.py` reasoning-parser plugin in each repo, which needs vLLM ≥ 0.20.
+# MAGIC - `--exclude-tools-when-tool-choice-none`: otherwise vLLM keeps the tools in the prompt for `tool_choice="none"`
+# MAGIC   and Granite writes `<tool_call>` markup into `content`.
 # MAGIC If the file is missing, the command falls back to vLLM's built-in `nemotron_v3` parser, which IBM also lists.
 # MAGIC Tool calls use the `qwen3_coder` parser, per the model card.
 
@@ -154,6 +190,7 @@ def vllm_command(spec: GraniteSpec, model_dir: str, port: int) -> str:
     else:
         reasoning = "--reasoning-parser nemotron_v3"
     return " ".join([
+        "VLLM_USE_FLASHINFER_SAMPLER=0",
         "python -u -m vllm.entrypoints.openai.api_server",
         f"--model {model_dir}",
         f"--served-model-name {spec.name}",
@@ -166,6 +203,9 @@ def vllm_command(spec: GraniteSpec, model_dir: str, port: int) -> str:
         "--enable-prefix-caching",
         reasoning,
         "--tool-call-parser qwen3_coder --enable-auto-tool-choice",
+        # With tool_choice="none", drop the tools from the prompt so the model answers in prose
+        # instead of writing tool-call markup into content.
+        "--exclude-tools-when-tool-choice-none",
     ])
 
 # COMMAND ----------
@@ -279,7 +319,7 @@ def sha256(path: str) -> str:
 # MAGIC |---|---|---|
 # MAGIC | **`MODEL_CARD.md` inside the logged model's artifacts** (next to IBM's upstream `README.md` in the weights folder) | No, versioned with the weights | The card is the record of *this* version: the weights SHA, vLLM command, GPU, and limits that were actually deployed. It can't drift from what's serving, and it moves with the model through `copy_model_version` / Delta Sharing. |
 # MAGIC | **UC registered-model and model-version descriptions** | Yes | What people see in Catalog Explorer and through the API (`MlflowClient.get_model_version`). The registered model describes the family; each version description carries the card summary plus the latest load-test results. |
-# MAGIC | **UC tags** on the model and version | Yes | Structured, filterable facts (`license`, `base_model`, `hf_revision`, `gpu`, `max_model_len`, `loadtest.*`) for governance queries and automation. |
+# MAGIC | **UC tags** on the model and version | Yes | Structured, filterable facts (`license`, `base_model`, `hf_revision`, `gpu`, `max_model_len`, `loadtest_*`) for governance queries and automation. |
 # MAGIC
 # MAGIC Load-test results arrive *after* the version exists, so they go into the mutable layers (description, tags) and
 # MAGIC are logged as metrics on the version's MLflow **LoggedModel**. They are never written into the immutable artifact.
@@ -302,7 +342,7 @@ tags: [granite, ibm, databricks, custom-llm-serving, express-deployment]
 ## Model details
 - **Developer:** IBM (Granite team). Upstream card: https://huggingface.co/{spec.repo_id}
   (shipped unmodified as `{spec.name}/README.md`, sha256 `{upstream_readme_sha[:16]}…`).
-- **Weights:** `{spec.repo_id}` at revision `{revision}`, bf16, ~{spec.params_b:g}B parameters, unmodified.
+- **Weights:** `{spec.repo_id}` at revision `{revision}`, {spec.precision}, ~{spec.params_b:g}B parameters, unmodified.
 - **Architecture:** dense decoder-only transformer (`GraniteForCausalLM`), {spec.n_layers} layers, GQA with {spec.n_kv_heads} KV heads.
 - **License:** Apache 2.0.
 - **Languages (tested by IBM):** English, German, Spanish, French, Japanese, Portuguese, Arabic, Czech, Italian, Korean, Dutch, Chinese.
@@ -324,17 +364,17 @@ as a source of facts without retrieval or grounding; contexts longer than the de
 | Entrypoint | `{command}` |
 
 ### Usage notes
-- Thinking is **on by default**. Pass `extra_body={{"chat_template_kwargs": {{"enable_thinking": False}}}}` for direct answers.
+- Thinking is **on by default**; reasoning comes back in `reasoning_content`, the answer in `content`. Pass `extra_body={{"chat_template_kwargs": {{"enable_thinking": False}}}}` for direct answers.
 - IBM recommends `temperature=1.0`, `top_p=0.95`; `max_tokens` 8192 with thinking, 2048 without.
 - Reasoning text is returned separately from the answer by the reasoning parser.
 
-## Evaluation (from IBM's model card, not re-measured here)
+## Evaluation (from {spec.benchmarks_source}; not re-measured here)
 | Benchmark | Score |
 |---|---|
 {bench_rows}
 
 ## Serving performance
-Measured after deployment. See the model version **description** and `loadtest.*` **tags** in Unity Catalog, and the
+Measured after deployment. See the model version **description** and `loadtest_*` **tags** in Unity Catalog, and the
 metrics on this version's MLflow LoggedModel.
 
 ## Risks and limitations
@@ -407,6 +447,8 @@ def serve(spec: GraniteSpec, version: str):
     )
     existing = {e.name for e in w.serving_endpoints.list()}
     if spec.endpoint in existing:
+        # A config update fails with ResourceConflict while another update is in progress, so wait it out first.
+        w.serving_endpoints.wait_get_serving_endpoint_not_updating(spec.endpoint, timeout=timedelta(minutes=60))
         w.serving_endpoints.update_config_and_wait(
             name=spec.endpoint, served_entities=[entity], timeout=timedelta(minutes=60))
     else:
@@ -459,7 +501,7 @@ print(deployed)
 
 # COMMAND ----------
 
-from openai import AsyncOpenAI, OpenAI
+from openai import OpenAI
 
 ctx = dbutils.notebook.entry_point.getDbutils().notebook().getContext()
 HOST = ctx.apiUrl().get()
@@ -481,7 +523,8 @@ for key in SELECTED:
 # MAGIC %md
 # MAGIC ### B2. Read the card back from the versioned artifact
 # MAGIC
-# MAGIC Download only `MODEL_CARD.md` from the version's storage location rather than the whole model.
+# MAGIC A `models:/<name>/<version>/<path>` URI downloads just `MODEL_CARD.md` (a few KB), not the weights. MLflow gets
+# MAGIC temporary Unity Catalog credentials for it, so no cloud storage credentials are needed.
 
 # COMMAND ----------
 
@@ -489,8 +532,8 @@ uc = mlflow.MlflowClient()
 for key in SELECTED:
     spec = MODELS[key]
     version = uc.get_model_version_by_alias(spec.uc_name, "latest_deployed").version
-    root = uc.get_model_version_download_uri(spec.uc_name, version)
-    path = mlflow.artifacts.download_artifacts(artifact_uri=f"{root}/artifacts/MODEL_CARD.md")
+    path = mlflow.artifacts.download_artifacts(
+        artifact_uri=f"models:/{spec.uc_name}/{version}/artifacts/MODEL_CARD.md", dst_path=tempfile.mkdtemp())
     print(f"=== {spec.uc_name} v{version}\n{open(path).read()[:1200]}…\n")
 
 # COMMAND ----------
@@ -498,7 +541,7 @@ for key in SELECTED:
 # MAGIC %md
 # MAGIC ## C. Load test
 # MAGIC
-# MAGIC An async client streams every request and records, per request:
+# MAGIC `loadtest.py` (next to this notebook) streams every request and records, per request:
 # MAGIC - **TTFT**: time to the first streamed token (prefill + queueing).
 # MAGIC - **ITL**: mean gap between later tokens (decode speed one user feels).
 # MAGIC - **End-to-end latency** and **output tokens**.
@@ -510,109 +553,24 @@ for key in SELECTED:
 
 # COMMAND ----------
 
-import asyncio
+import sys
 
-import numpy as np
 import pandas as pd
+
+sys.path.append(os.getcwd())  # loadtest.py sits next to this notebook
+import loadtest
 
 CONCURRENCY = [1, 4, 16, 32, 64]
 REQUESTS_PER_LEVEL = 64
 MAX_TOKENS = 256
 
-_PARAGRAPH = (
-    "Model risk management asks every production model to carry documentation that explains what it is for, "
-    "how it was built and tested, where it must not be used, and who owns it. For large language models this "
-    "includes the upstream weights and their revision, the inference settings, the hardware, the context limit, "
-    "and the measured latency and throughput under expected load. "
-)
-WORKLOADS = {
-    # ~150 prompt tokens: interactive chat.
-    "chat": "Explain in plain language why a deployed LLM needs a model card. " + _PARAGRAPH,
-    # ~2K prompt tokens: retrieval-augmented summarization.
-    "rag_2k": "Summarize the following notes in five bullet points.\n\n" + _PARAGRAPH * 24,
-}
-
-
-async def one_request(aclient: AsyncOpenAI, endpoint: str, prompt: str) -> dict:
-    t0 = time.perf_counter()
-    first, stamps, ok, err = None, [], True, None
-    try:
-        stream = await aclient.chat.completions.create(
-            model=endpoint, messages=[{"role": "user", "content": prompt}],
-            max_tokens=MAX_TOKENS, temperature=1.0, top_p=0.95, stream=True,
-            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-        )
-        async for chunk in stream:
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            extra = getattr(delta, "model_extra", None) or {}
-            text = delta.content or extra.get("reasoning_content") or extra.get("reasoning")
-            if text:
-                now = time.perf_counter()
-                first = first or now
-                stamps.append(now)
-    except Exception as e:  # noqa: BLE001 - record and keep the run going
-        ok, err = False, str(e)[:200]
-    end = time.perf_counter()
-    n = len(stamps)
-    return {
-        "ok": ok, "error": err, "output_tokens": n,
-        "ttft_s": (first - t0) if first else None,
-        "itl_ms": (np.mean(np.diff(stamps)) * 1000) if n > 1 else None,
-        "e2e_s": end - t0,
-    }
-
-
-async def run_level(endpoint: str, prompt: str, concurrency: int, n: int) -> tuple[list, float]:
-    aclient = AsyncOpenAI(api_key=TOKEN, base_url=f"{HOST}/serving-endpoints", max_retries=0, timeout=300)
-    sem = asyncio.Semaphore(concurrency)
-
-    async def bounded():
-        async with sem:
-            return await one_request(aclient, endpoint, prompt)
-
-    t0 = time.perf_counter()
-    rows = await asyncio.gather(*[bounded() for _ in range(n)])
-    wall = time.perf_counter() - t0
-    await aclient.close()
-    return rows, wall
-
-
-def summarize(model: str, workload: str, concurrency: int, rows: list, wall: float) -> dict:
-    df = pd.DataFrame(rows)
-    good = df[df.ok]
-    pct = lambda s, q: float(np.nanpercentile(s.dropna(), q)) if s.notna().any() else None  # noqa: E731
-    return {
-        "model": model, "workload": workload, "concurrency": concurrency,
-        "requests": len(df), "errors": int((~df.ok).sum()),
-        "req_per_s": len(good) / wall,
-        "output_tok_per_s": good.output_tokens.sum() / wall,
-        "ttft_p50_s": pct(good.ttft_s, 50), "ttft_p95_s": pct(good.ttft_s, 95),
-        "itl_p50_ms": pct(good.itl_ms, 50),
-        "e2e_p50_s": pct(good.e2e_s, 50), "e2e_p95_s": pct(good.e2e_s, 95),
-        "mean_output_tokens": float(good.output_tokens.mean()) if len(good) else 0.0,
-        "wall_s": wall,
-    }
-
-# COMMAND ----------
-
-results = []
+frames = []
 if RUN_LOAD_TEST:
     for key in SELECTED:
         spec = MODELS[key]
-        # Warm up so the first level doesn't pay for cold caches.
-        await run_level(spec.endpoint, WORKLOADS["chat"], 2, 4)
-        for workload, prompt in WORKLOADS.items():
-            for c in CONCURRENCY:
-                rows, wall = await run_level(spec.endpoint, prompt, c, max(REQUESTS_PER_LEVEL, c))
-                s = summarize(spec.name, workload, c, rows, wall)
-                results.append(s)
-                print(f"{spec.name:16s} {workload:7s} c={c:3d}  {s['output_tok_per_s']:8.1f} tok/s  "
-                      f"TTFT p50 {s['ttft_p50_s'] or float('nan'):.2f}s  ITL p50 {s['itl_p50_ms'] or float('nan'):.1f}ms  "
-                      f"errors {s['errors']}")
-
-bench = pd.DataFrame(results)
+        frames.append(await loadtest.run_sweep(HOST, TOKEN, spec.endpoint, spec.name, CONCURRENCY,
+                                               REQUESTS_PER_LEVEL, max_tokens=MAX_TOKENS))
+bench = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 display(bench)
 
 # COMMAND ----------
@@ -622,24 +580,8 @@ display(bench)
 
 # COMMAND ----------
 
-import matplotlib.pyplot as plt
-
 if len(bench):
-    fig, axes = plt.subplots(1, len(WORKLOADS), figsize=(6 * len(WORKLOADS), 4.5), squeeze=False)
-    for ax, workload in zip(axes[0], WORKLOADS):
-        for model, g in bench[bench.workload == workload].groupby("model"):
-            g = g.sort_values("concurrency")
-            ax.plot(g.output_tok_per_s, g.e2e_p50_s, marker="o", label=model)
-            for _, r in g.iterrows():
-                ax.annotate(int(r.concurrency), (r.output_tok_per_s, r.e2e_p50_s), fontsize=8,
-                            xytext=(3, 3), textcoords="offset points")
-        ax.set(title=f"{workload}: throughput vs latency ({GPU_LABEL})",
-               xlabel="output tokens / s (all users)", ylabel="p50 end-to-end latency (s)")
-        ax.grid(alpha=0.3)
-        ax.legend()
-    plt.tight_layout()
-    fig.savefig("granite_load_test.png", dpi=120)
-    plt.show()
+    loadtest.plot(bench, title_suffix=f"({GPU_LABEL})", path="granite_load_test.png")
 
 # COMMAND ----------
 
@@ -648,7 +590,7 @@ if len(bench):
 # MAGIC
 # MAGIC - Append the raw summary to a Delta table for history.
 # MAGIC - Log the metrics on each version's **LoggedModel** (MLflow 3), so they show on the model version.
-# MAGIC - Update the **version description** and **`loadtest.*` tags**. The immutable `MODEL_CARD.md` is left alone.
+# MAGIC - Update the **version description** and **`loadtest_*` tags**. The immutable `MODEL_CARD.md` is left alone.
 
 # COMMAND ----------
 
@@ -657,7 +599,7 @@ from datetime import datetime, timezone
 if len(bench):
     run_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     table = f"{CATALOG}.{SCHEMA}.granite_load_test"
-    (spark.createDataFrame(bench.assign(run_ts=run_ts, gpu=GPU_LABEL, max_tokens=MAX_TOKENS))
+    (spark.createDataFrame(loadtest.for_spark(bench).assign(run_ts=run_ts, gpu=GPU_LABEL, max_tokens=MAX_TOKENS))
         .write.mode("append").option("mergeSchema", "true").saveAsTable(table))
     print("appended to", table)
 
@@ -683,10 +625,10 @@ if len(bench):
                 mlflow.log_artifact("granite_load_test.png")
 
         for k, v in {
-            "loadtest.date": run_ts[:10],
-            "loadtest.peak_output_tok_per_s": f"{peak.output_tok_per_s:.0f}",
-            "loadtest.peak_at_concurrency": str(int(peak.concurrency)),
-            "loadtest.chat_c1_ttft_p50_s": f"{metrics['loadtest_chat_c1_ttft_p50_s']:.2f}",
+            "loadtest_date": run_ts[:10],
+            "loadtest_peak_output_tok_per_s": f"{peak.output_tok_per_s:.0f}",
+            "loadtest_peak_at_concurrency": str(int(peak.concurrency)),
+            "loadtest_chat_c1_ttft_p50_s": f"{metrics['loadtest_chat_c1_ttft_p50_s']:.2f}",
             "validation_status": "load_tested",
         }.items():
             uc.set_model_version_tag(spec.uc_name, mv.version, k, v)
