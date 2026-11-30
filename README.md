@@ -68,6 +68,7 @@ endpoint), and gated with `mlflow.genai.evaluate`. Fully synthetic, with unit te
 
 | Folder | What's in it |
 |--------|--------------|
+| [`granite_serving/`](granite_serving/README.md) | IBM Granite 4.2 3B / 8B / 30B on A100 via custom LLM serving + express deployment, versioned model cards in UC, streaming load test |
 | [`pii_serving/`](pii_serving/README.md) | PII scrubbing via vLLM entrypoint serving — Qwen3-4B / LoRA / Gemma-27B sweep on serverless GPU |
 | [`embedding_serving/`](embedding_serving/README.md) | Bioclinical ModernBERT embedding serving with TEI + throughput profiling ([`REPORT.md`](embedding_serving/REPORT.md)) |
 | [`vllm/`](vllm/) | vLLM PII-detection throughput profiling |
