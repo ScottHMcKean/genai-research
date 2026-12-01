@@ -3,7 +3,10 @@ WITH entities AS (
   FROM system.serving.served_entities GROUP BY served_entity_id
 )
 SELECT date(eu.request_time) AS request_date, eu.workspace_id,
-       'Model Serving endpoint' AS source, e.endpoint_name AS endpoint, e.entity_type AS destination_type,
+       'Model Serving endpoint' AS source,
+       -- served_entities lags new endpoints by hours; fall back to the ID so their traffic still shows
+       coalesce(e.endpoint_name, concat('served_entity:', eu.served_entity_id)) AS endpoint,
+       coalesce(e.entity_type, '(pending served_entities)') AS destination_type,
        eu.requester,
        coalesce(eu.usage_context['application'], eu.usage_context['app'], eu.usage_context['project'], '(none)') AS app,
        eu.status_code >= 400 AS is_error,

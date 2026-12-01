@@ -107,6 +107,13 @@ Model Serving bills the endpoint creator, not the caller. For per-caller spend o
 **usage tracking** in the endpoint's AI Gateway settings. Callers can attribute traffic to an app with
 `usage_context`, e.g. `{"usage_context": {"application": "support-bot"}}`.
 
+Tested on the custom LLM endpoints in this repo:
+- **`endpoint_usage`** records requester, `usage_context`, tokens (streamed included), and status within ~10 minutes.
+- **Inference tables** keep full payloads but drop `usage_context`.
+- **`system.serving.served_entities`** can lag new endpoints by hours, so `LEFT JOIN` to it.
+- **Per-caller dollars** on a dedicated endpoint are an allocation: endpoint $/hour split by each caller's share of
+  tokens.
+
 
 Start with Databricks' **Model Serving cost dashboard**
 ([docs](https://docs.databricks.com/aws/en/admin/system-tables/model-serving-cost),

@@ -26,6 +26,7 @@ traffic AS (
   WHERE eu.request_time >= date_sub(current_date(), 90)
   GROUP BY ALL
 )
+-- Tokens join through served_entities, which lags new endpoints by hours.
 SELECT c.*, coalesce(t.requests, 0) AS requests, coalesce(t.requesters, 0) AS requesters,
        coalesce(t.input_tokens, 0) AS input_tokens, coalesce(t.output_tokens, 0) AS output_tokens,
        c.list_usd / nullif(t.output_tokens, 0) * 1e6 AS usd_per_1m_output_tokens,

@@ -93,6 +93,8 @@ The vLLM flags common to every variant:
 | 7 | Reading `MODEL_CARD.md` from the version's `abfss://` path needs cloud credentials. | `models:/<name>/<version>/artifacts/MODEL_CARD.md` (4 KB, UC-issued credentials). |
 | 8 | Serverless retried failed jobs automatically, and a second run raced the first on the same endpoint (`ResourceConflict`). | `max_retries: 0` for test jobs; `serve()` waits for in-progress updates. |
 | 9 | H100 serverless notebook capacity never became available during the test. | Used an A10 notebook. Serving GPU capacity wasn't an issue. |
+| 10 | `system.serving.served_entities` lagged new endpoints by hours, so joins from `endpoint_usage` to it dropped their traffic. | Dashboard `LEFT JOIN` + fallback to `served_entity:<id>`; the inference table logs `served_entity_id` for mapping. |
+| 11 | `usage_context` is removed from inference-table request bodies. | Attribute apps from `system.serving.endpoint_usage.usage_context`. |
 
 ## Cost and usage attribution
 
@@ -109,7 +111,18 @@ The vLLM flags common to every variant:
   - `put-ai-gateway` with usage tracking and inference tables was **accepted** on both custom LLM endpoints.
   - Both inference tables were created in UC.
   - Requests carrying `usage_context` were accepted.
-  - Rows in `system.serving.endpoint_usage`: *pending*.
+  - **`system.serving.endpoint_usage` works for custom LLM endpoints.** It recorded every request (256 for the 8B
+    FP8, 236 for the 8B bf16). Each row has the `requester`, the caller-set `usage_context` (all four test apps
+    attributed), `request_streaming`, input and output tokens (streamed too), and the status code.
+  - **Inference tables** (`<prefix>_payload`) logged the same requests with full request and response JSON and the
+    `requester`. `usage_context` is **removed** from the logged request, so attribute apps from `endpoint_usage`.
+    Streamed responses are logged as chunks, so take token counts from `endpoint_usage` too.
+  - **Lag:** rows appeared in both tables within ~10 minutes of the requests. But **`system.serving.served_entities`
+    (endpoint name ↔ served-entity ID) lagged by hours**: its latest snapshot predated the 8B endpoints. A query
+    that inner-joins to it silently drops a new endpoint's traffic. The dashboard falls back to the served-entity ID.
+  - **The gap that remains:** billing (dollars) is per endpoint, and usage (tokens, requester, app) is per request.
+    Per-caller dollars for a dedicated endpoint are an **allocation**: the endpoint's hourly cost split by each
+    caller's share of tokens. They aren't billed directly.
 - **Dashboard.** [`dashboards/serverless_ai_spend.lvdash.json`](dashboards/serverless_ai_spend.lvdash.json) is a
   general serverless and AI spend dashboard built on system tables. It filters by date, workspace, domain,
   category, usage policy, billed identity, `project` / `env` / `cost_center` tags, endpoint, and requester, and has
