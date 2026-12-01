@@ -55,6 +55,8 @@
 
 # COMMAND ----------
 
+import os
+
 dbutils.widgets.text("catalog", "main", "UC catalog")
 dbutils.widgets.text("schema", "granite", "UC schema")
 dbutils.widgets.multiselect("models", "3b", ["3b", "8b", "8b-fp8", "30b", "30b-fp8"], "Models to deploy")
@@ -64,6 +66,8 @@ dbutils.widgets.text("endpoint_prefix", "granite-4-2", "Endpoint name prefix")
 dbutils.widgets.text("usage_policy_id", "", "Serverless usage policy ID (optional)")
 dbutils.widgets.text("cost_center", "", "cost_center tag (optional)")
 dbutils.widgets.text("env", "dev", "env tag")
+# Optional: a Hugging Face mirror, e.g. an Artifactory "huggingface" remote repository URL.
+dbutils.widgets.text("hf_endpoint", "", "Hugging Face mirror URL (optional)")
 
 CATALOG = dbutils.widgets.get("catalog")
 SCHEMA = dbutils.widgets.get("schema")
@@ -74,6 +78,10 @@ ENDPOINT_PREFIX = dbutils.widgets.get("endpoint_prefix")
 USAGE_POLICY_ID = dbutils.widgets.get("usage_policy_id").strip() or None
 COST_CENTER = dbutils.widgets.get("cost_center").strip()
 ENV = dbutils.widgets.get("env").strip() or "dev"
+HF_ENDPOINT = dbutils.widgets.get("hf_endpoint").strip()
+if HF_ENDPOINT:
+    # huggingface_hub reads HF_ENDPOINT when it is imported, so set it before the helpers import it.
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
 print(CATALOG, SCHEMA, SELECTED, RUN_DEPLOY, RUN_LOAD_TEST)
 
 # COMMAND ----------

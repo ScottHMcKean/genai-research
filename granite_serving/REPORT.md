@@ -1,43 +1,55 @@
 # Report: IBM Granite 4.2 on Databricks custom LLM serving (A100)
 
-**Date:** 2026-11-30 to 2026-12-01 · **Cloud:** Azure Databricks, `eastus2` · **Serving GPU:** 1x A100 80 GB
-(`GPU_LARGE`) per endpoint · **Stack:** vLLM 0.28.0, express deployment (`env_pack`), MLflow 3.13, Unity Catalog
+> Writing standard: the text in this report follows ASD-STE100 Simplified Technical English.
+
+| Item | Value |
+|---|---|
+| Date | 2026-11-30 to 2026-12-01 |
+| Cloud and region | Azure Databricks, `eastus2` |
+| Serving GPU | 1x A100 80 GB (`GPU_LARGE`) for each endpoint |
+| Software | vLLM 0.28.0, express deployment (`env_pack`), MLflow 3.13, Unity Catalog |
 
 ## Summary
 
-- **All five variants deploy and serve on a single A100**, from 3B up to the 30B in bf16, with zero errors at
-  every concurrency level tested (1 to 64).
-- **The 30B fits on one A100 in bf16, with little to spare.** ~55 GiB of weights leaves ~15 GiB of KV cache. Its
-  throughput stops growing at 32 concurrent requests, and context is capped at 16K.
-- **IBM's official FP8 checkpoints are the better choice on A100 for the larger models.** The A100 has no FP8
-  tensor cores, so vLLM uses a weight-only FP8 kernel (FP8 weights, bf16 compute). That halves weight memory and
-  the bytes read per decoded token. Gains measured against bf16:
+1. All five model variants operate on one A100. This includes the 30B in bf16.
+   There were zero errors at 1 to 64 concurrent users.
+2. The 30B in bf16 fits on one A100, but the free memory is small.
+   The weights use approximately 55 GiB. This leaves approximately 15 GiB for the KV cache.
+   Throughput does not increase above 32 concurrent requests. The context limit is 16K tokens.
+3. On the A100, use IBM's FP8 checkpoints for the larger models.
+   The A100 has no FP8 tensor cores. vLLM keeps the weights in FP8 and calculates in bf16.
+   This decreases the weight memory and the data that the GPU reads for each token by 50%.
 
-  | Model | Single-user decode | Chat throughput at peak | Context |
-  |---|---|---|---|
-  | 30B | ~1.7× faster | 2× higher | 32K instead of 16K |
-  | 8B | ~1.55× faster | +12% | unchanged |
+   | Model | Speed for one user | Chat throughput at peak | Context |
+   |---|---|---|---|
+   | 30B FP8 compared to bf16 | 1.7 times faster | 2 times higher | 32K, not 16K |
+   | 8B FP8 compared to bf16 | 1.55 times faster | 12% higher | No change |
 
-  IBM publishes no FP8 accuracy numbers, and this test checks behaviour, not accuracy.
-- **Long prompts are limited by prefill compute, which FP8 doesn't speed up.** At ~2K-token prompts and 64 users,
-  the 8B runs at ~960 tok/s in either precision and the 30B at ~300 tok/s. For RAG-heavy traffic, add replicas or
-  use a faster GPU rather than quantizing.
-- **All five variants are OpenAI-compatible.** Every one passes all 18 core checks in `02_validate_endpoint.py`:
-  schemas, streaming, parameters, JSON mode and schema, and tool calling (auto, required, named, none, multi-turn,
-  streamed). Only the 30B handles parallel tool calls. The 3B and 8B make one call or none when asked for two.
-- **Cost is $5.14 per endpoint-hour at list price** (73.4 DBU/h on Azure), whatever the traffic. Cost per token
-  therefore depends on utilization:
+   IBM does not publish accuracy scores for FP8. This test did not measure accuracy.
+4. FP8 does not make long prompts faster. The prefill calculation limits the speed.
+   At 2K-token prompts and 64 users, the 8B gives approximately 960 tokens/s in each precision.
+   The 30B gives approximately 300 tokens/s.
+   For traffic with long prompts, add replicas or use a faster GPU.
+5. All five variants pass the 18 core checks in `02_validate_endpoint.py`.
+   The checks include schemas, streaming, parameters, JSON output, and tool calls.
+   Only the 30B makes parallel tool calls. The 3B and 8B make zero or one call when the prompt asks for two.
+6. Each endpoint costs $5.14 per hour at list price (73.4 DBU per hour on Azure).
+   The cost does not change with traffic. Thus, the cost per token changes with use:
 
-  | Model | $ / 1M output tokens, fully batched | $ / 1M output tokens, one user |
-  |---|---|---|
-  | 3B | $0.24 | $10 |
-  | 30B FP8 | $1.07 | $32 |
+   | Model | $ per 1M output tokens, full batches | $ per 1M output tokens, one user |
+   |---|---|---|
+   | 3B | $0.24 | $10 |
+   | 30B FP8 | $1.07 | $32 |
 
 ## Results
 
-Load test: `loadtest.py`, closed loop, 64 requests per level, 256 streamed output tokens, thinking off, and a unique
-prompt prefix per request (no prefix-cache hits). `chat` ≈ 150 prompt tokens; `rag_2k` ≈ 2K prompt tokens. $/1M
-output tokens = $5.14/h ÷ (output tok/s × 3600) × 10⁶.
+The load test used `loadtest.py` with these settings:
+
+- Closed loop, 64 requests for each concurrency level.
+- 256 streamed output tokens for each request. Thinking off.
+- A unique prompt prefix for each request. Thus, no prefix-cache hits.
+- `chat`: approximately 150 prompt tokens. `rag_2k`: approximately 2K prompt tokens.
+- $ per 1M output tokens = $5.14 per hour ÷ (output tokens per second × 3600) × 10⁶.
 
 | Variant | ITL p50, 1 user | Out tok/s, 1 user | Out tok/s, chat peak | Chat e2e p95 @64 | Out tok/s, RAG peak | RAG TTFT p50 @64 | $/1M out, 1 user | $/1M out, peak |
 |---|---|---|---|---|---|---|---|---|
@@ -72,7 +84,7 @@ determinism, `n>1`, logprobs, parallel tool calls, reasoning toggle, and `ai_que
 | 30B bf16 | ~58 GB | 256 KB | 16,384 | 32 |
 | 30B FP8 | ~30 GB | 256 KB | 32,768 | 64 |
 
-The vLLM flags common to every variant:
+All variants use these vLLM settings:
 
 - `--reasoning-parser granite_thinking_parser` with IBM's plugin
 - `--tool-call-parser qwen3_coder --enable-auto-tool-choice`
@@ -82,51 +94,43 @@ The vLLM flags common to every variant:
 
 ## Findings and fixes
 
-| # | Finding | Fix (in this repo) |
+| # | Finding | Fix in this folder |
 |---|---|---|
-| 1 | `--default-chat-template-kwargs '{"enable_thinking": false}'` changes the prompt but not the reasoning parser. Plain requests returned an empty `content`, with the answer in `reasoning_content` (5/17 core checks). | Removed. Thinking stays on by default; requests turn it off with `chat_template_kwargs`. |
-| 2 | With `tool_choice="none"`, Granite still wrote `<tool_call>` markup into `content`, because vLLM keeps the tools in the prompt. | `--exclude-tools-when-tool-choice-none`; the validation check now fails on markup. |
-| 3 | Load tests that repeat the same prompt hit the prefix cache, so a 2K-token prompt showed 0.06 s TTFT. | A unique prefix per request. Measured TTFT at 64 users rose to 2.6 s (3B). |
-| 4 | vLLM's FP8 weight-only kernel reads the GPU's max memory clock through NVML. Serverless notebook A10s are virtual GPUs (`A10-24Q`) that don't expose it, so FP8 can't be smoke-tested there. | The local smoke test is skipped only on that NVML error. The A100 endpoints are unaffected. |
-| 5 | FEVM catalog ownership through the workspace-admins group wasn't enough inside the job (`PERMISSION_DENIED` on `USE CATALOG`). | Grant the user directly. The notebook now checks permissions before downloading. |
-| 6 | UC model tag keys reject `.`, and endpoint tag values must be non-empty. | `loadtest_*` / `openai_compat_*` keys; empty tags are omitted. |
-| 7 | Reading `MODEL_CARD.md` from the version's `abfss://` path needs cloud credentials. | `models:/<name>/<version>/artifacts/MODEL_CARD.md` (4 KB, UC-issued credentials). |
-| 8 | Serverless retried failed jobs automatically, and a second run raced the first on the same endpoint (`ResourceConflict`). | `max_retries: 0` for test jobs; `serve()` waits for in-progress updates. |
-| 9 | H100 serverless notebook capacity never became available during the test. | Used an A10 notebook. Serving GPU capacity wasn't an issue. |
-| 10 | `system.serving.served_entities` lagged new endpoints by hours, so joins from `endpoint_usage` to it dropped their traffic. | Dashboard `LEFT JOIN` + fallback to `served_entity:<id>`; the inference table logs `served_entity_id` for mapping. |
-| 11 | `usage_context` is removed from inference-table request bodies. | Attribute apps from `system.serving.endpoint_usage.usage_context`. |
+| 1 | `--default-chat-template-kwargs '{"enable_thinking": false}'` changes the prompt, but not the reasoning parser. Plain requests gave an empty `content`. The answer was in `reasoning_content`. Only 5 of 17 core checks passed. | Do not use this flag. Thinking stays on by default. Each request turns it off with `chat_template_kwargs`. |
+| 2 | With `tool_choice="none"`, Granite wrote `<tool_call>` text into `content`. vLLM keeps the tools in the prompt. | Add `--exclude-tools-when-tool-choice-none`. The check fails if `content` has tool-call text. |
+| 3 | The load test sent the same prompt each time. The prefix cache answered, so a 2K-token prompt showed 0.06 s TTFT. | Add a unique prefix to each prompt. The 3B TTFT at 64 users then increased to 2.6 s. |
+| 4 | vLLM's FP8 kernel reads the GPU memory clock through NVML. Serverless notebook A10s are virtual GPUs (`A10-24Q`). They do not supply this value. | Skip the local test only for this NVML error. The A100 endpoints are not affected. |
+| 5 | The job could not use the catalog through workspace-admins group ownership (`PERMISSION_DENIED` on `USE CATALOG`). | Grant the privileges directly to the user. The notebook checks permissions before the download. |
+| 6 | UC model tag keys do not accept `.`. Endpoint tag values must not be empty. | Use `loadtest_*` and `openai_compat_*` keys. Do not send empty tags. |
+| 7 | The `abfss://` path of the model version needs cloud credentials. | Read `models:/<name>/<version>/artifacts/MODEL_CARD.md`. UC supplies the credentials. |
+| 8 | Serverless jobs did automatic retries. A second run then tried to update the same endpoint (`ResourceConflict`). | Set `max_retries` to 0 for test jobs. `serve()` waits for the current update to stop. |
+| 9 | No H100 serverless notebook capacity was available during the test. | Use an A10 notebook. The serving GPUs had no capacity problem. |
+| 10 | `system.serving.served_entities` showed new endpoints hours late. An inner join from `endpoint_usage` removed their traffic. | Use a `LEFT JOIN`. Show `served_entity:<id>` when the name is not available. |
+| 11 | Inference tables remove `usage_context` from the request body. | Get the application name from `system.serving.endpoint_usage.usage_context`. |
 
 ## Cost and usage attribution
 
-- **Scale-to-zero** is on by default; cold-start DBUs are billed on `..._LAUNCH_...` SKUs.
-- **Endpoint tags** (`project`, `model_size`, `precision`, `uc_model_version`, `gpu`, `env`, `owner`, optional
-  `cost_center`) land in `system.billing.usage.custom_tags`. An optional serverless usage policy adds account-level
-  attribution tags; see [`COST_AND_GOVERNANCE.md`](COST_AND_GOVERNANCE.md).
-- **Who pays vs who calls.** For Model Serving, billing records only the endpoint creator
-  (`identity_metadata.created_by`), not the caller. Unity Gateway can't front custom model endpoints: its
-  destinations are pay-per-token, provisioned throughput, and external models. Per-caller attribution therefore
-  comes from the legacy per-endpoint AI Gateway: **usage tracking** (`system.serving.endpoint_usage`:
-  requester, tokens, and the caller-set `usage_context`) and **inference tables** (full payloads).
-  The test on the 8B endpoints:
-  - `put-ai-gateway` with usage tracking and inference tables was **accepted** on both custom LLM endpoints.
-  - Both inference tables were created in UC.
-  - Requests carrying `usage_context` were accepted.
-  - **`system.serving.endpoint_usage` works for custom LLM endpoints.** It recorded every request (256 for the 8B
-    FP8, 236 for the 8B bf16). Each row has the `requester`, the caller-set `usage_context` (all four test apps
-    attributed), `request_streaming`, input and output tokens (streamed too), and the status code.
-  - **Inference tables** (`<prefix>_payload`) logged the same requests with full request and response JSON and the
-    `requester`. `usage_context` is **removed** from the logged request, so attribute apps from `endpoint_usage`.
-    Streamed responses are logged as chunks, so take token counts from `endpoint_usage` too.
-  - **Lag:** rows appeared in both tables within ~10 minutes of the requests. But **`system.serving.served_entities`
-    (endpoint name ↔ served-entity ID) lagged by hours**: its latest snapshot predated the 8B endpoints. A query
-    that inner-joins to it silently drops a new endpoint's traffic. The dashboard falls back to the served-entity ID.
-  - **The gap that remains:** billing (dollars) is per endpoint, and usage (tokens, requester, app) is per request.
-    Per-caller dollars for a dedicated endpoint are an **allocation**: the endpoint's hourly cost split by each
-    caller's share of tokens. They aren't billed directly.
-- **Dashboard.** [`dashboards/serverless_ai_spend.lvdash.json`](dashboards/serverless_ai_spend.lvdash.json) is a
-  general serverless and AI spend dashboard built on system tables. It filters by date, workspace, domain,
-  category, usage policy, billed identity, `project` / `env` / `cost_center` tags, endpoint, and requester, and has
-  three pages: spend, tokens and users, and dedicated-endpoint unit economics.
+- Scale-to-zero is on by default. Cold-start DBUs use the `..._LAUNCH_...` SKUs.
+- Endpoint tags go into `system.billing.usage.custom_tags`. A serverless usage policy can add more tags.
+  Refer to [`COST_AND_GOVERNANCE.md`](COST_AND_GOVERNANCE.md).
+- Model Serving billing shows the endpoint creator (`identity_metadata.created_by`). It does not show the caller.
+- Unity Gateway does not support custom model endpoints as destinations.
+  Its destinations are pay-per-token models, provisioned throughput models, and external models.
+- For custom endpoints, the AI Gateway settings on the endpoint give data for each caller.
+  The test on the 8B endpoints gave these results:
+  1. `put-ai-gateway` with usage tracking and inference tables worked on both custom LLM endpoints.
+  2. `system.serving.endpoint_usage` recorded all requests: 256 for the 8B FP8 and 236 for the 8B bf16.
+     Each row has the requester, the `usage_context` from the caller, the streaming flag, the tokens, and the status code.
+     All four test application names were recorded.
+  3. The inference tables (`<prefix>_payload`) recorded the same requests with the full request and response JSON.
+     They do not keep `usage_context`. They store streamed responses as chunks.
+     Thus, get application names and token counts from `endpoint_usage`.
+  4. Rows arrived in both tables in approximately 10 minutes.
+     `system.serving.served_entities` was hours late. The dashboard shows the served entity ID until the name is available.
+  5. Billing gives the cost for each endpoint. Usage tracking gives the tokens for each request.
+     To get the cost for each caller, divide the endpoint cost by the token share of each caller.
+- [`dashboards/serverless_ai_spend.lvdash.json`](dashboards/serverless_ai_spend.lvdash.json) shows all serverless and AI spend.
+  It filters by date, workspace, domain, category, usage policy, billed identity, tags, endpoint, and requester.
 
 ## Full load-test tables
 
@@ -207,7 +211,8 @@ The vLLM flags common to every variant:
 
 ## Not covered
 
-- **Accuracy.** Benchmark scores in the model cards are IBM's. FP8 accuracy wasn't measured.
-- **Speculative decoding, FP8 KV cache, and `--max-num-batched-tokens` tuning** weren't tried.
-- **Multiple replicas.** All endpoints ran one replica (`workload_size=Small`).
-- **H100 (AWS `GPU_XLARGE`)** wasn't tested.
+- Accuracy. The model card scores come from IBM. This test did not measure FP8 accuracy.
+- Speculative decoding, FP8 KV cache, and `--max-num-batched-tokens` tuning.
+- More than one replica. All endpoints used one replica (`workload_size=Small`).
+- H100 serving on AWS (`GPU_XLARGE`).
+- A Hugging Face mirror (for example, Artifactory) with the `hf_endpoint` widget.
