@@ -31,8 +31,11 @@
 # MAGIC   so the notebook skips the local test for models that don't fit (it still logs and deploys them).
 # MAGIC - `CREATE MODEL` on the target Unity Catalog schema.
 # MAGIC
-# MAGIC > **Cost:** each endpoint holds a dedicated A100 while it runs. Custom LLM endpoints don't autoscale, and this
-# MAGIC > notebook turns scale-to-zero off. Run the **Clean up** cell when you're done.
+# MAGIC > **Cost:** each endpoint bills a dedicated A100 while it has a replica up. Custom LLM endpoints don't autoscale,
+# MAGIC > so this notebook turns **scale-to-zero on**: an idle endpoint releases its GPU, and the next request waits one to
+# MAGIC > several minutes while the weights reload (the 30B takes longest). For production latency, set `SCALE_TO_ZERO = False`.
+# MAGIC > Every endpoint is tagged for cost attribution (see **Tags and usage policy** below), and
+# MAGIC > `03_cost_and_usage.py` reports spend from the system tables.
 
 # COMMAND ----------
 
@@ -48,10 +51,13 @@
 
 dbutils.widgets.text("catalog", "main", "UC catalog")
 dbutils.widgets.text("schema", "granite", "UC schema")
-dbutils.widgets.multiselect("models", "3b", ["3b", "8b", "30b", "30b-fp8"], "Models to deploy")
+dbutils.widgets.multiselect("models", "3b", ["3b", "8b", "8b-fp8", "30b", "30b-fp8"], "Models to deploy")
 dbutils.widgets.dropdown("run_deploy", "true", ["true", "false"], "A+B: deploy + model card")
 dbutils.widgets.dropdown("run_load_test", "true", ["true", "false"], "C: load test")
 dbutils.widgets.text("endpoint_prefix", "granite-4-2", "Endpoint name prefix")
+dbutils.widgets.text("usage_policy_id", "", "Serverless usage policy ID (optional)")
+dbutils.widgets.text("cost_center", "", "cost_center tag (optional)")
+dbutils.widgets.text("env", "dev", "env tag")
 
 CATALOG = dbutils.widgets.get("catalog")
 SCHEMA = dbutils.widgets.get("schema")
@@ -59,6 +65,9 @@ SELECTED = [m for m in dbutils.widgets.get("models").split(",") if m]
 RUN_DEPLOY = dbutils.widgets.get("run_deploy") == "true"
 RUN_LOAD_TEST = dbutils.widgets.get("run_load_test") == "true"
 ENDPOINT_PREFIX = dbutils.widgets.get("endpoint_prefix")
+USAGE_POLICY_ID = dbutils.widgets.get("usage_policy_id").strip() or None
+COST_CENTER = dbutils.widgets.get("cost_center").strip()
+ENV = dbutils.widgets.get("env").strip() or "dev"
 print(CATALOG, SCHEMA, SELECTED, RUN_DEPLOY, RUN_LOAD_TEST)
 
 # COMMAND ----------
@@ -71,7 +80,7 @@ from databricks.sdk.service.serving import ServingModelWorkloadType
 WORKLOAD_TYPE = ServingModelWorkloadType.GPU_LARGE
 GPU_LABEL = "1x A100 80GB"
 WORKLOAD_SIZE = "Small"          # Number of replicas. Custom LLM endpoints don't autoscale; size for peak.
-SCALE_TO_ZERO = False            # Recommended off for production; a cold start reloads the weights.
+SCALE_TO_ZERO = True             # Idle endpoints release the GPU. Turn off for production latency (cold start reloads weights).
 
 LOCAL_PORT = 3080                # AI Runtime notebooks allow ports 3000-3999 for local servers.
 SERVING_PORT = 8080              # The endpoint runs the entrypoint on 8080.
@@ -126,6 +135,13 @@ MODELS = {
                       max_model_len=32768, max_num_seqs=128, gpu_memory_utilization=0.90,
                       benchmarks={"MMLU-Pro": 74.04, "GPQA": 64.14, "BFCL v4": 52.39,
                                   "IFBench (prompt)": 79.33, "RULER 128K": 71.41}),
+    # IBM's official FP8 checkpoint of the 8B (same format as the 30B FP8 below).
+    "8b-fp8": GraniteSpec("8b-fp8", "ibm-granite/granite-4.2-8b-fp8", 9.0, 40, 8, 128,
+                          max_model_len=32768, max_num_seqs=128, gpu_memory_utilization=0.90,
+                          precision="fp8",
+                          benchmarks={"MMLU-Pro": 74.04, "GPQA": 64.14, "BFCL v4": 52.39,
+                                      "IFBench (prompt)": 79.33, "RULER 128K": 71.41},
+                          benchmarks_source="IBM's bf16 Granite 4.2 8B model card (FP8 not evaluated by IBM)"),
     # ~58 GB of weights leaves ~15 GB for KV cache on 80 GB (~57K tokens at 256 KB/token),
     # so cap the context at 16K and the batch at 32 sequences.
     "30b": GraniteSpec("30b", "ibm-granite/granite-4.2-30b", 29.0, 64, 8, 128,
@@ -257,6 +273,18 @@ def fits_locally(spec: GraniteSpec) -> bool:
     return spec.weights_gb + kv_gb + overhead_gb < total_gb * spec.gpu_memory_utilization
 
 
+def _log_errors(log_path: str, limit: int = 40) -> str:
+    """The root cause of a vLLM startup failure is usually far above the final traceback; pull it out."""
+    keys = ("error", "exception", "out of memory", "not supported", "unsupported", "insufficient", "assert")
+    seen, out = set(), []
+    for line in open(log_path, errors="ignore"):
+        low = line.lower()
+        if any(k in low for k in keys) and "site-packages" not in line and line.strip() not in seen:
+            seen.add(line.strip())
+            out.append(line.rstrip()[:300])
+    return "\n".join(out[-limit:]) or open(log_path).read()[-4000:]
+
+
 def local_smoke_test(spec: GraniteSpec, model_dir: str, timeout_s: int = 1200) -> str:
     """Start vLLM locally with the exact entrypoint flags and send one non-thinking chat request."""
     log_path = f"{spec.name}-vllm.log"
@@ -268,7 +296,7 @@ def local_smoke_test(spec: GraniteSpec, model_dir: str, timeout_s: int = 1200) -
         t0 = time.time()
         while time.time() - t0 < timeout_s:
             if proc.poll() is not None:
-                raise RuntimeError(f"vLLM exited early:\n{open(log_path).read()[-4000:]}")
+                raise RuntimeError(f"vLLM exited early. Error lines from {log_path}:\n{_log_errors(log_path)}")
             try:
                 if requests.get(f"http://localhost:{LOCAL_PORT}/health", timeout=2).ok:
                     break
@@ -288,9 +316,17 @@ def local_smoke_test(spec: GraniteSpec, model_dir: str, timeout_s: int = 1200) -
             timeout=120,
         )
         r.raise_for_status()
+        # Show what vLLM chose: quantization kernel, weight memory, KV-cache size, max concurrency.
+        keep = ("marlin", "fp8", "quantiz", "kv cache", "concurrency", "model loading took", "cuda graph")
+        for line in open(log_path):
+            if any(k in line.lower() for k in keep):
+                print("  vllm:", line.strip()[:200])
         return r.json()["choices"][0]["message"]["content"]
     finally:
-        os.killpg(os.getpgid(proc.pid), 15)
+        try:
+            os.killpg(os.getpgid(proc.pid), 15)
+        except ProcessLookupError:
+            pass  # vLLM already exited
         proc.wait(timeout=60)
 
 
@@ -436,11 +472,34 @@ def document_in_uc(spec: GraniteSpec, version: str, card: str, revision: str):
     client.set_registered_model_alias(spec.uc_name, "latest_deployed", version)
 
 
+def endpoint_tags(spec: GraniteSpec, version: str) -> dict:
+    """Tags propagate to system.billing.usage.custom_tags, so keep them stable and low-cardinality."""
+    from databricks.sdk import WorkspaceClient
+
+    tags = {
+        "project": "granite-express-serving",
+        "model_family": "granite-4.2",
+        "model_size": spec.key.split("-")[0],
+        "precision": spec.precision,
+        "uc_model": spec.uc_name,
+        "uc_model_version": str(version),
+        "gpu": GPU_LABEL.replace(" ", "-").lower(),
+        "workload_type": WORKLOAD_TYPE.value,
+        "serving_stack": "vllm-custom-llm",
+        "env": ENV,
+        "owner": WorkspaceClient().current_user.me().user_name,
+    }
+    if COST_CENTER:
+        tags["cost_center"] = COST_CENTER
+    return tags
+
+
 def serve(spec: GraniteSpec, version: str):
     from databricks.sdk import WorkspaceClient
     from databricks.sdk.service.serving import EndpointCoreConfigInput, EndpointTag, ServedEntityInput
 
     w = WorkspaceClient()
+    tags = [EndpointTag(key=k, value=v) for k, v in endpoint_tags(spec, version).items()]
     entity = ServedEntityInput(
         entity_name=spec.uc_name, entity_version=str(version),
         workload_type=WORKLOAD_TYPE, workload_size=WORKLOAD_SIZE, scale_to_zero_enabled=SCALE_TO_ZERO,
@@ -451,14 +510,33 @@ def serve(spec: GraniteSpec, version: str):
         w.serving_endpoints.wait_get_serving_endpoint_not_updating(spec.endpoint, timeout=timedelta(minutes=60))
         w.serving_endpoints.update_config_and_wait(
             name=spec.endpoint, served_entities=[entity], timeout=timedelta(minutes=60))
+        w.serving_endpoints.patch(spec.endpoint, add_tags=tags)  # keep tags current (e.g. uc_model_version)
     else:
         w.serving_endpoints.create_and_wait(
             name=spec.endpoint,
             config=EndpointCoreConfigInput(name=spec.endpoint, served_entities=[entity]),
-            tags=[EndpointTag(key="model", value=spec.name), EndpointTag(key="demo", value="granite-express")],
+            tags=tags,
+            # Serverless usage policy: its custom tags also land in system.billing.usage.custom_tags.
+            budget_policy_id=USAGE_POLICY_ID,
             timeout=timedelta(minutes=60),
         )
     return w.serving_endpoints.get(spec.endpoint).state
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Tags and usage policy
+# MAGIC
+# MAGIC Two mechanisms put attribution into `system.billing.usage.custom_tags`:
+# MAGIC
+# MAGIC | Mechanism | Set by | Scope | Use for |
+# MAGIC |---|---|---|---|
+# MAGIC | **Endpoint tags** (`endpoint_tags()` above) | this notebook, on create and on every update | one endpoint | what is running: `model_family`, `model_size`, `precision`, `uc_model_version`, `gpu`, `env`, `owner` |
+# MAGIC | **Serverless usage policy** (`usage_policy_id` widget → `budget_policy_id`) | an admin, under **Settings → Compute → Serverless usage policies** | all serverless usage by a user or group that uses the policy | who pays: business unit, cost centre, budget line |
+# MAGIC
+# MAGIC Keep tag values low-cardinality. Use one key per dimension you want to group by in a dashboard, and no
+# MAGIC request IDs or timestamps. Usage policies aren't retroactive. To add one to an existing endpoint, open the
+# MAGIC endpoint's **Endpoint details** page (needs `CAN MANAGE`).
 
 # COMMAND ----------
 

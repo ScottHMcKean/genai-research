@@ -41,6 +41,25 @@ The 30B leaves about 15 GB of the 80 GB for KV cache, so its context and batch a
 support 128K natively. Raise `max_model_len` only if you can give up concurrency. Reasoning uses IBM's
 `granite_thinking_parser.py` plugin from the model repo, and tool calls use the `qwen3_coder` parser.
 
+## Cost and governance
+
+- **Scale-to-zero is on by default.** Idle endpoints release the A100. Turn it off for production latency.
+- **Every endpoint is tagged** (`project`, `model_size`, `precision`, `uc_model_version`, `gpu`, `env`, `owner`,
+  plus an optional `cost_center`). An optional serverless usage policy can be attached through the `usage_policy_id`
+  widget.
+- [`03_cost_and_usage.py`](03_cost_and_usage.py) reports daily spend per endpoint, spend by tag, untagged spend,
+  cold-start share, tokens, and $/1M output tokens from the system tables.
+- [`COST_AND_GOVERNANCE.md`](COST_AND_GOVERNANCE.md) has the tagging standard, usage-policy samples (Terraform and
+  SDK), and dashboard guidance.
+
+Measured on Azure `eastus2`: each 1x A100 endpoint bills **$5.14/hour at list price** (73.4 DBU/h). At that rate:
+
+| | $/1M output tokens, 1 user | $/1M output tokens, peak |
+|---|---|---|
+| 3B bf16 | $10.13 | $0.24 |
+| 30B FP8 | $32.45 | $1.07 |
+| 30B bf16 | $55.62 | $2.15 |
+
 ## Where the model card lives
 
 Unity Catalog has no dedicated model card object, so the card is split by who needs it:
