@@ -1,7 +1,7 @@
 # IBM Granite 4.2 on A100 with custom LLM serving
 
 [`granite_express_serving.py`](granite_express_serving.py) takes IBM's dense
-**Granite 4.2 3B, 8B, and 30B** models (plus IBM's FP8 30B) from Hugging Face to Databricks Model Serving endpoints on
+**Granite 4.2 3B, 8B, and 30B** models (plus IBM's FP8 8B and 30B) from Hugging Face to Databricks Model Serving endpoints on
 **1x A100 80 GB**. It documents each model with a versioned model card and load-tests the endpoints.
 
 | Section | What it does |
@@ -22,9 +22,9 @@ compatibility checks covering schemas, streaming, parameters, JSON mode and sche
 2. Turn on the **Serverless GPU compute** and **Custom LLM Serving for Databricks Model Serving** previews.
 3. Open the notebook on **AI Runtime** with the **Standard v6** environment. The first cell installs pinned
    `vllm==0.28.0`, `transformers==5.17.0`, and `mlflow==3.13.0`. An **H100** notebook can smoke-test every model
-   locally. An A10 notebook tests only the 3B and 8B; the notebook skips the local test for models that don't fit.
+   locally. An A10 notebook tests only the models that fit. Serverless A10s are virtual GPUs without NVML clocks, which vLLM's FP8 kernel needs, so FP8 models are also skipped there.
    To run it as a job, use `environment_version: "6"` with task `compute.hardware_accelerator: GPU_1xA10`.
-4. Set the widgets: `catalog`, `schema`, `models` (any of `3b,8b,30b,30b-fp8`), then **Run all**.
+4. Set the widgets: `catalog`, `schema`, `models` (any of `3b,8b,8b-fp8,30b,30b-fp8`), then **Run all**.
 5. Optionally, run `02_validate_endpoint.py` on each endpoint. It needs no GPU.
 6. Run the **Clean up** cell when you're done. Each endpoint holds an A100, and scale-to-zero is off.
 
@@ -35,9 +35,10 @@ compatibility checks covering schemas, streaming, parameters, JSON mode and sche
 | 3B | ~7 GB | 80 KB | 32,768 | 256 |
 | 8B | ~18 GB | 160 KB | 32,768 | 128 |
 | 30B | ~58 GB | 256 KB | 16,384 | 32 |
+| 8B FP8 | ~9 GB | 160 KB | 32,768 | 128 |
 | 30B FP8 | ~30 GB | 256 KB | 32,768 | 64 |
 
-The 30B leaves about 15 GB of the 80 GB for KV cache, so its context and batch are capped. All three models
+The 30B leaves about 15 GB of the 80 GB for KV cache, so its context and batch are capped. All the models
 support 128K natively. Raise `max_model_len` only if you can give up concurrency. Reasoning uses IBM's
 `granite_thinking_parser.py` plugin from the model repo, and tool calls use the `qwen3_coder` parser.
 
@@ -49,6 +50,9 @@ support 128K natively. Raise `max_model_len` only if you can give up concurrency
   widget.
 - [`03_cost_and_usage.py`](03_cost_and_usage.py) reports daily spend per endpoint, spend by tag, untagged spend,
   cold-start share, tokens, and $/1M output tokens from the system tables.
+- [`dashboards/serverless_ai_spend.lvdash.json`](dashboards/serverless_ai_spend.lvdash.json) is a general serverless
+  and AI spend dashboard on system tables, sliced by usage policy, billed identity, tags, endpoint, and requester.
+  Import it with **Dashboards → Import**, or regenerate it with `dashboards/build_dashboard.py`.
 - [`COST_AND_GOVERNANCE.md`](COST_AND_GOVERNANCE.md) has the tagging standard, usage-policy samples (Terraform and
   SDK), and dashboard guidance.
 
@@ -85,29 +89,19 @@ show the server-side view.
 
 ## Tested results
 
-Run end to end on Azure Databricks (`eastus2`) on 2026-11-30. Endpoints ran on 1x A100 80 GB (`GPU_LARGE`),
-and models were logged from an A10 serverless GPU notebook. Every request streamed 256 output tokens with
-thinking off and a unique prompt prefix (no prefix-cache hits). Zero errors at every level.
+**Full report: [`REPORT.md`](REPORT.md)**, covering all five variants, OpenAI-compatibility results, findings and
+fixes, cost, and the attribution test.
 
-| | 3B bf16 | 30B FP8 | 30B bf16 |
+| Variant (1x A100 80 GB) | Out tok/s, 1 user | Out tok/s, chat peak | $/1M out tokens, peak |
 |---|---|---|---|
-| Inter-token latency, 1 user (p50) | 6.9 ms | 22.2 ms | 38.6 ms |
-| Output tok/s, 1 user | 141 | 44 | 26 |
-| Output tok/s, chat, 64 users | 5,974 | 1,331 | 665 (plateaus at 32) |
-| e2e p95, chat, 64 users | 2.7 s | 12.3 s | 24.6 s |
-| Output tok/s, 2K-token prompts, 64 users | 1,861 | 333 | 276 |
-| TTFT p50, 2K-token prompts, 64 users | 2.6 s | 17.9 s | 22.7 s |
-| OpenAI compatibility (`02_validate_endpoint.py`) | 18/18 core, 6/7 optional | 18/18 core, 7/7 optional | 18/18 core, 7/7 optional |
+| 3B bf16 | 141 | 5,974 | $0.24 |
+| 8B bf16 | 77 | 3,384 | $0.42 |
+| 8B FP8 | 119 | 3,787 | $0.38 |
+| 30B bf16 | 26 | 665 | $2.15 |
+| 30B FP8 | 44 | 1,331 | $1.07 |
 
-- **The 30B fits on one A100 in bf16, with little to spare.** About 55 GiB of weights leaves ~15 GiB of KV cache.
-  The endpoint log showed 91% KV-cache use at 32 running requests, and requests beyond that queue.
-- **IBM's FP8 checkpoint (`granite-4.2-30b-fp8`) is the better 30B option on A100.** The A100 has no FP8 tensor
-  cores, so vLLM keeps the weights in FP8 and computes in 16-bit. That halves the bytes read per token: decode
-  is ~1.7x faster, chat throughput ~2x higher, and context is 32K instead of 16K. IBM publishes no FP8 accuracy
-  numbers, and this test checks behaviour, not accuracy.
-- **Long prompts are prefill-bound for the 30B.** At 2K-token prompts, both 30B variants stay near 300 tok/s
-  however many users there are. For RAG-heavy traffic, add replicas or use an H100 rather than quantizing.
-- The 3B's one optional miss is parallel tool calls: it made one call (or none) when asked for two cities.
+On A100, use IBM's FP8 checkpoints for the 30B (and the 8B), which keep FP8 weights and compute in bf16.
+Long-prompt (RAG) throughput is prefill-bound in either precision.
 
 ## Gotchas found while testing
 

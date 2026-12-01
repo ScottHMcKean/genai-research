@@ -1,0 +1,2237 @@
+{
+ "datasets": [
+  {
+   "name": "ds_spend",
+   "displayName": "Serverless + AI spend",
+   "queryLines": [
+    "SELECT *, CASE WHEN domain = 'AI' THEN list_usd END AS ai_usd FROM (\n",
+    "SELECT\n",
+    "  u.usage_date,\n",
+    "  u.workspace_id,\n",
+    "  u.billing_origin_product AS product,\n",
+    "  CASE\n",
+    "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.product_features.serving_type = 'GPU_MODEL' THEN 'Serving: custom GPU'\n",
+    "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.product_features.model_serving.offering_type = 'BATCH_INFERENCE' THEN 'Serving: batch inference'\n",
+    "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.product_features.model_serving.offering_type = 'PROVISIONED_THROUGHPUT' THEN 'Serving: provisioned throughput'\n",
+    "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.usage_type = 'TOKEN' THEN 'Serving: pay-per-token'\n",
+    "    WHEN u.billing_origin_product = 'MODEL_SERVING' AND u.product_features.serving_type = 'FEATURE' THEN 'Serving: feature serving'\n",
+    "    WHEN u.billing_origin_product = 'MODEL_SERVING' THEN 'Serving: custom CPU / other'\n",
+    "    WHEN u.billing_origin_product IN ('AI_RUNTIME') OR u.usage_type = 'GPU_TIME' THEN 'AI Runtime (serverless GPU)'\n",
+    "    WHEN u.billing_origin_product IN ('AGENT_BRICKS', 'SUPERVISOR_AGENT', 'AGENT_EVALUATION') THEN 'Agents'\n",
+    "    WHEN u.billing_origin_product IN ('AI_FUNCTIONS', 'GENIE', 'VECTOR_SEARCH', 'AI_GATEWAY') THEN CASE u.billing_origin_product WHEN 'AI_FUNCTIONS' THEN 'AI Functions' WHEN 'GENIE' THEN 'Genie' WHEN 'VECTOR_SEARCH' THEN 'Vector Search' ELSE 'AI Gateway' END\n",
+    "    WHEN u.billing_origin_product = 'SQL' THEN 'Serverless SQL'\n",
+    "    WHEN u.billing_origin_product IN ('JOBS', 'DLT', 'LAKEFLOW_CONNECT') THEN 'Serverless jobs & pipelines'\n",
+    "    WHEN u.billing_origin_product = 'INTERACTIVE' THEN 'Serverless notebooks'\n",
+    "    WHEN u.billing_origin_product IN ('APPS', 'LAKEBASE') THEN initcap(u.billing_origin_product)\n",
+    "    ELSE 'Other serverless'\n",
+    "  END AS category,\n",
+    "  CASE WHEN u.billing_origin_product IN ('MODEL_SERVING', 'AI_RUNTIME', 'AGENT_BRICKS', 'SUPERVISOR_AGENT', 'AGENT_EVALUATION',\n",
+    "                                         'AI_FUNCTIONS', 'GENIE', 'VECTOR_SEARCH', 'AI_GATEWAY')\n",
+    "            OR u.usage_type = 'GPU_TIME' THEN 'AI' ELSE 'Data & apps' END AS domain,\n",
+    "  u.sku_name LIKE '%LAUNCH%' AS is_cold_start,\n",
+    "  coalesce(nullif(u.usage_metadata.endpoint_name, ''), nullif(u.usage_metadata.app_name, ''),\n",
+    "           nullif(u.usage_metadata.job_name, ''), nullif(u.usage_metadata.warehouse_id, ''),\n",
+    "           nullif(u.usage_metadata.notebook_path, ''), '(n/a)') AS resource,\n",
+    "  coalesce(nullif(u.usage_metadata.budget_policy_id, ''), '(no usage policy)') AS usage_policy_id,\n",
+    "  coalesce(nullif(u.identity_metadata.run_as, ''), nullif(u.identity_metadata.owned_by, ''),\n",
+    "           nullif(u.identity_metadata.created_by, ''), '(system)') AS billed_identity,\n",
+    "  coalesce(u.custom_tags['project'], '(untagged)') AS tag_project,\n",
+    "  coalesce(u.custom_tags['env'], '(untagged)') AS tag_env,\n",
+    "  coalesce(u.custom_tags['cost_center'], '(untagged)') AS tag_cost_center,\n",
+    "  coalesce(u.custom_tags['model_size'], '(n/a)') AS tag_model_size,\n",
+    "  coalesce(u.custom_tags['precision'], '(n/a)') AS tag_precision,\n",
+    "  sum(u.usage_quantity) AS dbus,\n",
+    "  sum(CASE WHEN u.custom_tags['project'] IS NULL AND u.custom_tags['cost_center'] IS NULL THEN u.usage_quantity * CAST(lp.pricing.default AS DOUBLE) END) AS untagged_usd,\n",
+    "  sum(CASE WHEN coalesce(u.usage_metadata.budget_policy_id, '') = '' THEN u.usage_quantity * CAST(lp.pricing.default AS DOUBLE) END) AS no_policy_usd,\n",
+    "  sum(u.usage_quantity * CAST(lp.pricing.default AS DOUBLE)) AS list_usd\n",
+    "FROM system.billing.usage u\n",
+    "LEFT JOIN system.billing.list_prices lp\n",
+    "  ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud AND u.usage_unit = lp.usage_unit\n",
+    " AND u.usage_start_time >= lp.price_start_time\n",
+    " AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)\n",
+    "WHERE u.usage_date >= date_sub(current_date(), 90)\n",
+    "  AND coalesce(u.product_features.is_serverless, true)\n",
+    "  AND u.billing_origin_product NOT IN ('NETWORKING', 'DEFAULT_STORAGE')\n",
+    "GROUP BY ALL\n",
+    "\n",
+    ")\n"
+   ]
+  },
+  {
+   "name": "ds_requests",
+   "displayName": "Requests and tokens",
+   "queryLines": [
+    "WITH entities AS (\n",
+    "  SELECT served_entity_id, any_value(endpoint_name) AS endpoint_name, any_value(entity_type) AS entity_type\n",
+    "  FROM system.serving.served_entities GROUP BY served_entity_id\n",
+    ")\n",
+    "SELECT date(eu.request_time) AS request_date, eu.workspace_id,\n",
+    "       'Model Serving endpoint' AS source, e.endpoint_name AS endpoint, e.entity_type AS destination_type,\n",
+    "       eu.requester,\n",
+    "       coalesce(eu.usage_context['application'], eu.usage_context['app'], eu.usage_context['project'], '(none)') AS app,\n",
+    "       eu.status_code >= 400 AS is_error,\n",
+    "       count(*) AS requests,\n",
+    "       sum(eu.input_token_count) AS input_tokens,\n",
+    "       sum(eu.output_token_count) AS output_tokens\n",
+    "FROM system.serving.endpoint_usage eu\n",
+    "LEFT JOIN entities e ON eu.served_entity_id = e.served_entity_id\n",
+    "WHERE eu.request_time >= date_sub(current_date(), 90)\n",
+    "GROUP BY ALL\n",
+    "UNION ALL\n",
+    "SELECT date(g.event_time), g.workspace_id, 'Unity Gateway',\n",
+    "       coalesce(nullif(g.service_name, ''), g.endpoint_name), coalesce(nullif(g.destination_type, ''), g.service_type),\n",
+    "       g.requester,\n",
+    "       coalesce(g.request_tags['application'], g.request_tags['app'], g.request_tags['project'], '(none)'),\n",
+    "       g.status_code >= 400,\n",
+    "       count(*), sum(g.input_tokens), sum(g.output_tokens)\n",
+    "FROM system.ai_gateway.usage g\n",
+    "WHERE g.event_time >= date_sub(current_date(), 90)\n",
+    "GROUP BY ALL\n"
+   ]
+  },
+  {
+   "name": "ds_unit_cost",
+   "displayName": "Dedicated endpoint unit cost",
+   "queryLines": [
+    "WITH cost AS (\n",
+    "  SELECT u.usage_date, u.workspace_id, u.usage_metadata.endpoint_name AS endpoint,\n",
+    "         coalesce(u.custom_tags['model_size'], '(n/a)') AS tag_model_size,\n",
+    "         coalesce(u.custom_tags['precision'], '(n/a)') AS tag_precision,\n",
+    "         sum(u.usage_quantity * CAST(lp.pricing.default AS DOUBLE)) AS list_usd,\n",
+    "         sum(CASE WHEN u.sku_name LIKE '%LAUNCH%' THEN u.usage_quantity * CAST(lp.pricing.default AS DOUBLE) END) AS cold_start_usd,\n",
+    "         sum((unix_timestamp(u.usage_end_time) - unix_timestamp(u.usage_start_time)) / 3600.0) AS billed_hours\n",
+    "  FROM system.billing.usage u\n",
+    "  LEFT JOIN system.billing.list_prices lp\n",
+    "    ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud AND u.usage_unit = lp.usage_unit\n",
+    "   AND u.usage_start_time >= lp.price_start_time\n",
+    "   AND (lp.price_end_time IS NULL OR u.usage_start_time < lp.price_end_time)\n",
+    "  WHERE u.billing_origin_product = 'MODEL_SERVING'\n",
+    "    AND u.product_features.serving_type IN ('GPU_MODEL', 'MODEL')\n",
+    "    AND u.usage_date >= date_sub(current_date(), 90)\n",
+    "  GROUP BY ALL\n",
+    "),\n",
+    "entities AS (\n",
+    "  SELECT served_entity_id, any_value(endpoint_name) AS endpoint_name FROM system.serving.served_entities GROUP BY 1\n",
+    "),\n",
+    "traffic AS (\n",
+    "  SELECT date(eu.request_time) AS usage_date, e.endpoint_name AS endpoint,\n",
+    "         count(*) AS requests, count(DISTINCT eu.requester) AS requesters,\n",
+    "         sum(eu.output_token_count) AS output_tokens, sum(eu.input_token_count) AS input_tokens\n",
+    "  FROM system.serving.endpoint_usage eu JOIN entities e ON eu.served_entity_id = e.served_entity_id\n",
+    "  WHERE eu.request_time >= date_sub(current_date(), 90)\n",
+    "  GROUP BY ALL\n",
+    ")\n",
+    "SELECT c.*, coalesce(t.requests, 0) AS requests, coalesce(t.requesters, 0) AS requesters,\n",
+    "       coalesce(t.input_tokens, 0) AS input_tokens, coalesce(t.output_tokens, 0) AS output_tokens,\n",
+    "       c.list_usd / nullif(t.output_tokens, 0) * 1e6 AS usd_per_1m_output_tokens,\n",
+    "       t.requests IS NULL AS no_tracked_traffic\n",
+    "FROM cost c LEFT JOIN traffic t ON c.usage_date = t.usage_date AND c.endpoint = t.endpoint\n"
+   ]
+  }
+ ],
+ "pages": [
+  {
+   "name": "filters",
+   "displayName": "Filters",
+   "pageType": "PAGE_TYPE_GLOBAL_FILTERS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "f_date",
+      "queries": [
+       {
+        "name": "f_date_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "usage_date",
+           "expression": "`usage_date`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "f_date_ds_requests",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "request_date",
+           "expression": "`request_date`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "f_date_ds_unit_cost",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "usage_date",
+           "expression": "`usage_date`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-date-range-picker",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "usage_date",
+          "displayName": "Date",
+          "queryName": "f_date_ds_spend"
+         },
+         {
+          "fieldName": "request_date",
+          "displayName": "Date",
+          "queryName": "f_date_ds_requests"
+         },
+         {
+          "fieldName": "usage_date",
+          "displayName": "Date",
+          "queryName": "f_date_ds_unit_cost"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Date"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 4,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_workspace",
+      "queries": [
+       {
+        "name": "f_workspace_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "workspace_id",
+           "expression": "`workspace_id`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "f_workspace_ds_requests",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "workspace_id",
+           "expression": "`workspace_id`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "f_workspace_ds_unit_cost",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "workspace_id",
+           "expression": "`workspace_id`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "workspace_id",
+          "displayName": "Workspace",
+          "queryName": "f_workspace_ds_spend"
+         },
+         {
+          "fieldName": "workspace_id",
+          "displayName": "Workspace",
+          "queryName": "f_workspace_ds_requests"
+         },
+         {
+          "fieldName": "workspace_id",
+          "displayName": "Workspace",
+          "queryName": "f_workspace_ds_unit_cost"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Workspace"
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 0,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_domain",
+      "queries": [
+       {
+        "name": "f_domain_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "domain",
+           "expression": "`domain`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "domain",
+          "displayName": "Domain",
+          "queryName": "f_domain_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Domain"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 0,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_category",
+      "queries": [
+       {
+        "name": "f_category_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "category",
+           "expression": "`category`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "category",
+          "displayName": "Category",
+          "queryName": "f_category_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Category"
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 0,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_policy",
+      "queries": [
+       {
+        "name": "f_policy_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "usage_policy_id",
+           "expression": "`usage_policy_id`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "usage_policy_id",
+          "displayName": "Usage policy",
+          "queryName": "f_policy_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Usage policy"
+       }
+      }
+     },
+     "position": {
+      "x": 10,
+      "y": 0,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_identity",
+      "queries": [
+       {
+        "name": "f_identity_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "billed_identity",
+           "expression": "`billed_identity`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "billed_identity",
+          "displayName": "Billed identity",
+          "queryName": "f_identity_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Billed identity"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_project",
+      "queries": [
+       {
+        "name": "f_project_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "tag_project",
+           "expression": "`tag_project`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "tag_project",
+          "displayName": "Tag: project",
+          "queryName": "f_project_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tag: project"
+       }
+      }
+     },
+     "position": {
+      "x": 2,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_env",
+      "queries": [
+       {
+        "name": "f_env_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "tag_env",
+           "expression": "`tag_env`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "tag_env",
+          "displayName": "Tag: env",
+          "queryName": "f_env_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tag: env"
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_cc",
+      "queries": [
+       {
+        "name": "f_cc_ds_spend",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "tag_cost_center",
+           "expression": "`tag_cost_center`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "tag_cost_center",
+          "displayName": "Tag: cost_center",
+          "queryName": "f_cc_ds_spend"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Tag: cost_center"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_endpoint",
+      "queries": [
+       {
+        "name": "f_endpoint_ds_requests",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "endpoint",
+           "expression": "`endpoint`"
+          }
+         ],
+         "disaggregated": false
+        }
+       },
+       {
+        "name": "f_endpoint_ds_unit_cost",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "endpoint",
+           "expression": "`endpoint`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "endpoint",
+          "displayName": "Endpoint",
+          "queryName": "f_endpoint_ds_requests"
+         },
+         {
+          "fieldName": "endpoint",
+          "displayName": "Endpoint",
+          "queryName": "f_endpoint_ds_unit_cost"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Endpoint"
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "f_requester",
+      "queries": [
+       {
+        "name": "f_requester_ds_requests",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "requester",
+           "expression": "`requester`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "filter-multi-select",
+       "encodings": {
+        "fields": [
+         {
+          "fieldName": "requester",
+          "displayName": "Requester",
+          "queryName": "f_requester_ds_requests"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Requester"
+       }
+      }
+     },
+     "position": {
+      "x": 10,
+      "y": 2,
+      "width": 2,
+      "height": 2
+     }
+    }
+   ]
+  },
+  {
+   "name": "spend",
+   "displayName": "Serverless + AI spend",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "t1",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## Serverless + AI spend\n",
+        "\n",
+        "List-price spend from `system.billing.usage` \u00d7 `system.billing.list_prices` (last 90 days). Slice by usage policy, billed identity, and tags with the global filters. Model Serving bills the endpoint creator, not the caller; see **Tokens & users** for callers."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "k_total",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(list_usd)",
+         "displayName": "Total list spend",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Total list spend"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_ai",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "sum(ai_usd)",
+           "expression": "SUM(`ai_usd`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(ai_usd)",
+         "displayName": "AI spend",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "AI spend"
+       }
+      }
+     },
+     "position": {
+      "x": 3,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_untagged",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "sum(untagged_usd)",
+           "expression": "SUM(`untagged_usd`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(untagged_usd)",
+         "displayName": "Spend without project / cost_center tag",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Spend without project / cost_center tag"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_nopolicy",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "sum(no_policy_usd)",
+           "expression": "SUM(`no_policy_usd`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(no_policy_usd)",
+         "displayName": "Spend without a usage policy",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Spend without a usage policy"
+       }
+      }
+     },
+     "position": {
+      "x": 9,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "c_daily_domain",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          },
+          {
+           "name": "domain",
+           "expression": "`domain`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "daily(usage_date)",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Date"
+        },
+        "y": {
+         "fieldName": "sum(list_usd)",
+         "scale": {
+          "type": "quantitative"
+         },
+         "displayName": "Daily list spend by domain",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "color": {
+         "fieldName": "domain",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "domain"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Daily list spend by domain"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 5,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "c_category",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "category",
+           "expression": "`category`"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "sum(list_usd)",
+         "scale": {
+          "type": "quantitative"
+         },
+         "displayName": "Spend by category",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "y": {
+         "fieldName": "category",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "category"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Spend by category"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 11,
+      "width": 6,
+      "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "tb_policy",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "usage_policy_id",
+           "expression": "`usage_policy_id`"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          },
+          {
+           "name": "sum(ai_usd)",
+           "expression": "SUM(`ai_usd`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "usage_policy_id",
+          "displayName": "Usage policy"
+         },
+         {
+          "fieldName": "sum(list_usd)",
+          "displayName": "List $",
+          "format": {
+           "type": "number-currency",
+           "currencyCode": "USD",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(ai_usd)",
+          "displayName": "AI $",
+          "format": {
+           "type": "number-currency",
+           "currencyCode": "USD",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Spend by usage policy"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 11,
+      "width": 6,
+      "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "tb_identity",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "billed_identity",
+           "expression": "`billed_identity`"
+          },
+          {
+           "name": "domain",
+           "expression": "`domain`"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "billed_identity",
+          "displayName": "Billed identity"
+         },
+         {
+          "fieldName": "domain",
+          "displayName": "Domain"
+         },
+         {
+          "fieldName": "sum(list_usd)",
+          "displayName": "List $",
+          "format": {
+           "type": "number-currency",
+           "currencyCode": "USD",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Spend by billed identity"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 19,
+      "width": 6,
+      "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "tb_resource",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_spend",
+         "fields": [
+          {
+           "name": "category",
+           "expression": "`category`"
+          },
+          {
+           "name": "resource",
+           "expression": "`resource`"
+          },
+          {
+           "name": "tag_project",
+           "expression": "`tag_project`"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "category",
+          "displayName": "Category"
+         },
+         {
+          "fieldName": "resource",
+          "displayName": "Resource (endpoint / app / job / warehouse)"
+         },
+         {
+          "fieldName": "tag_project",
+          "displayName": "project"
+         },
+         {
+          "fieldName": "sum(list_usd)",
+          "displayName": "List $",
+          "format": {
+           "type": "number-currency",
+           "currencyCode": "USD",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Top resources"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 19,
+      "width": 6,
+      "height": 8
+     }
+    }
+   ]
+  },
+  {
+   "name": "tokens",
+   "displayName": "Tokens & users",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "t2",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## Tokens & users\n",
+        "\n",
+        "Per-request usage from `system.serving.endpoint_usage` (endpoints with usage tracking on, including custom models) and `system.ai_gateway.usage` (Unity Gateway services). `app` comes from the caller's `usage_context` / `request_tags` (`application`, `app`, or `project`)."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "k_req",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "sum(requests)",
+           "expression": "SUM(`requests`)"
+          },
+          {
+           "name": "daily(request_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `request_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(requests)",
+         "displayName": "Requests",
+         "format": {
+          "type": "number",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(request_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Requests"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_out",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "sum(output_tokens)",
+           "expression": "SUM(`output_tokens`)"
+          },
+          {
+           "name": "daily(request_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `request_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(output_tokens)",
+         "displayName": "Output tokens",
+         "format": {
+          "type": "number",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(request_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Output tokens"
+       }
+      }
+     },
+     "position": {
+      "x": 3,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_in",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "sum(input_tokens)",
+           "expression": "SUM(`input_tokens`)"
+          },
+          {
+           "name": "daily(request_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `request_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(input_tokens)",
+         "displayName": "Input tokens",
+         "format": {
+          "type": "number",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(request_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Input tokens"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_users",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "countdistinct(requester)",
+           "expression": "COUNT(DISTINCT `requester`)"
+          },
+          {
+           "name": "daily(request_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `request_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "countdistinct(requester)",
+         "displayName": "Distinct requesters",
+         "format": {
+          "type": "number"
+         }
+        },
+        "period": {
+         "fieldName": "daily(request_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Distinct requesters"
+       }
+      }
+     },
+     "position": {
+      "x": 9,
+      "y": 2,
+      "width": 3,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "c_tokens",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "daily(request_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `request_date`)"
+          },
+          {
+           "name": "sum(output_tokens)",
+           "expression": "SUM(`output_tokens`)"
+          },
+          {
+           "name": "source",
+           "expression": "`source`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "daily(request_date)",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Date"
+        },
+        "y": {
+         "fieldName": "sum(output_tokens)",
+         "scale": {
+          "type": "quantitative"
+         },
+         "displayName": "Daily output tokens by source",
+         "format": {
+          "type": "number",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "color": {
+         "fieldName": "source",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "source"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Daily output tokens by source"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 5,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "tb_req_user",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "requester",
+           "expression": "`requester`"
+          },
+          {
+           "name": "sum(requests)",
+           "expression": "SUM(`requests`)"
+          },
+          {
+           "name": "sum(input_tokens)",
+           "expression": "SUM(`input_tokens`)"
+          },
+          {
+           "name": "sum(output_tokens)",
+           "expression": "SUM(`output_tokens`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "requester",
+          "displayName": "Requester"
+         },
+         {
+          "fieldName": "sum(requests)",
+          "displayName": "Requests",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(input_tokens)",
+          "displayName": "Input tokens",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(output_tokens)",
+          "displayName": "Output tokens",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "By requester"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 11,
+      "width": 6,
+      "height": 8
+     }
+    },
+    {
+     "widget": {
+      "name": "tb_req_ep",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_requests",
+         "fields": [
+          {
+           "name": "source",
+           "expression": "`source`"
+          },
+          {
+           "name": "endpoint",
+           "expression": "`endpoint`"
+          },
+          {
+           "name": "app",
+           "expression": "`app`"
+          },
+          {
+           "name": "sum(requests)",
+           "expression": "SUM(`requests`)"
+          },
+          {
+           "name": "sum(output_tokens)",
+           "expression": "SUM(`output_tokens`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "source",
+          "displayName": "Source"
+         },
+         {
+          "fieldName": "endpoint",
+          "displayName": "Endpoint / service"
+         },
+         {
+          "fieldName": "app",
+          "displayName": "App"
+         },
+         {
+          "fieldName": "sum(requests)",
+          "displayName": "Requests",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(output_tokens)",
+          "displayName": "Output tokens",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "By endpoint and app"
+       }
+      }
+     },
+     "position": {
+      "x": 6,
+      "y": 11,
+      "width": 6,
+      "height": 8
+     }
+    }
+   ]
+  },
+  {
+   "name": "endpoints",
+   "displayName": "Dedicated endpoints",
+   "pageType": "PAGE_TYPE_CANVAS",
+   "layoutVersion": "GRID_V1",
+   "layout": [
+    {
+     "widget": {
+      "name": "t3",
+      "multilineTextboxSpec": {
+       "lines": [
+        "## Dedicated GPU / CPU endpoints (self-hosted SLMs)\n",
+        "\n",
+        "A provisioned endpoint bills per hour whatever its traffic. Compare billed dollars with tracked tokens: rising $/1M tokens or `no tracked traffic` days mean idle capacity, so scale to zero, shrink, or delete. Cold-start dollars are the `..._LAUNCH_...` SKUs from scale-to-zero restarts."
+       ]
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 0,
+      "width": 12,
+      "height": 2
+     }
+    },
+    {
+     "widget": {
+      "name": "k_ep_usd",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(list_usd)",
+         "displayName": "Dedicated endpoint spend",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Dedicated endpoint spend"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 2,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_ep_hours",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "sum(billed_hours)",
+           "expression": "SUM(`billed_hours`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(billed_hours)",
+         "displayName": "Billed endpoint-hours",
+         "format": {
+          "type": "number",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Billed endpoint-hours"
+       }
+      }
+     },
+     "position": {
+      "x": 4,
+      "y": 2,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "k_ep_cold",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "sum(cold_start_usd)",
+           "expression": "SUM(`cold_start_usd`)"
+          },
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "counter",
+       "encodings": {
+        "value": {
+         "fieldName": "sum(cold_start_usd)",
+         "displayName": "Cold-start spend",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "period": {
+         "fieldName": "daily(usage_date)"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Cold-start spend"
+       }
+      }
+     },
+     "position": {
+      "x": 8,
+      "y": 2,
+      "width": 4,
+      "height": 3
+     }
+    },
+    {
+     "widget": {
+      "name": "c_ep_daily",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "daily(usage_date)",
+           "expression": "DATE_TRUNC(\"DAY\", `usage_date`)"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          },
+          {
+           "name": "endpoint",
+           "expression": "`endpoint`"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 3,
+       "widgetType": "bar",
+       "encodings": {
+        "x": {
+         "fieldName": "daily(usage_date)",
+         "scale": {
+          "type": "temporal"
+         },
+         "displayName": "Date"
+        },
+        "y": {
+         "fieldName": "sum(list_usd)",
+         "scale": {
+          "type": "quantitative"
+         },
+         "displayName": "Daily spend by endpoint",
+         "format": {
+          "type": "number-currency",
+          "currencyCode": "USD",
+          "abbreviation": "compact",
+          "decimalPlaces": {
+           "type": "max",
+           "places": 1
+          }
+         }
+        },
+        "color": {
+         "fieldName": "endpoint",
+         "scale": {
+          "type": "categorical"
+         },
+         "displayName": "endpoint"
+        }
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Daily spend by endpoint"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 5,
+      "width": 12,
+      "height": 6
+     }
+    },
+    {
+     "widget": {
+      "name": "tb_unit",
+      "queries": [
+       {
+        "name": "main_query",
+        "query": {
+         "datasetName": "ds_unit_cost",
+         "fields": [
+          {
+           "name": "endpoint",
+           "expression": "`endpoint`"
+          },
+          {
+           "name": "tag_model_size",
+           "expression": "`tag_model_size`"
+          },
+          {
+           "name": "tag_precision",
+           "expression": "`tag_precision`"
+          },
+          {
+           "name": "sum(list_usd)",
+           "expression": "SUM(`list_usd`)"
+          },
+          {
+           "name": "sum(billed_hours)",
+           "expression": "SUM(`billed_hours`)"
+          },
+          {
+           "name": "sum(requests)",
+           "expression": "SUM(`requests`)"
+          },
+          {
+           "name": "sum(output_tokens)",
+           "expression": "SUM(`output_tokens`)"
+          },
+          {
+           "name": "max(requesters)",
+           "expression": "MAX(`requesters`)"
+          }
+         ],
+         "disaggregated": false
+        }
+       }
+      ],
+      "spec": {
+       "version": 2,
+       "widgetType": "table",
+       "encodings": {
+        "columns": [
+         {
+          "fieldName": "endpoint",
+          "displayName": "Endpoint"
+         },
+         {
+          "fieldName": "tag_model_size",
+          "displayName": "model_size"
+         },
+         {
+          "fieldName": "tag_precision",
+          "displayName": "precision"
+         },
+         {
+          "fieldName": "sum(list_usd)",
+          "displayName": "List $",
+          "format": {
+           "type": "number-currency",
+           "currencyCode": "USD",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(billed_hours)",
+          "displayName": "Billed hours",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(requests)",
+          "displayName": "Requests",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "sum(output_tokens)",
+          "displayName": "Output tokens",
+          "format": {
+           "type": "number",
+           "abbreviation": "compact",
+           "decimalPlaces": {
+            "type": "max",
+            "places": 1
+           }
+          }
+         },
+         {
+          "fieldName": "max(requesters)",
+          "displayName": "Max daily requesters"
+         }
+        ]
+       },
+       "frame": {
+        "showTitle": true,
+        "title": "Endpoint unit economics"
+       }
+      }
+     },
+     "position": {
+      "x": 0,
+      "y": 11,
+      "width": 12,
+      "height": 7
+     }
+    }
+   ]
+  }
+ ],
+ "uiSettings": {
+  "theme": {
+   "canvasBackgroundColor": {
+    "light": "#FCFCFC",
+    "dark": "#1F272D"
+   },
+   "widgetBackgroundColor": {
+    "light": "#FFFFFF",
+    "dark": "#11171C"
+   },
+   "widgetBorderColor": {
+    "light": "#FFFFFF",
+    "dark": "#11171C"
+   },
+   "fontColor": {
+    "light": "#11171C",
+    "dark": "#E8ECF0"
+   },
+   "selectionColor": {
+    "light": "#2272B4",
+    "dark": "#8ACAFF"
+   },
+   "visualizationColors": [
+    "#0072B2",
+    "#E69F00",
+    "#009E73",
+    "#CC79A7",
+    "#D55E00",
+    "#56B4E9",
+    "#F0E442",
+    "#999999"
+   ],
+   "widgetHeaderAlignment": "LEFT"
+  }
+ }
+}

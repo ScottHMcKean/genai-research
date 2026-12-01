@@ -2,8 +2,8 @@
 # MAGIC %md
 # MAGIC # IBM Granite 4.2 (3B / 8B / 30B) on A100 with custom LLM serving + express deployment
 # MAGIC
-# MAGIC This notebook takes the three dense **IBM Granite 4.2** models from Hugging Face to production
-# MAGIC endpoints, documents them, and load-tests them:
+# MAGIC This notebook takes the dense **IBM Granite 4.2** models (3B, 8B, 30B, plus IBM's official FP8 checkpoints of the
+# MAGIC 8B and 30B) from Hugging Face to production endpoints, documents them, and load-tests them:
 # MAGIC
 # MAGIC | Section | What it does |
 # MAGIC |---|---|
@@ -17,18 +17,24 @@
 # MAGIC | Granite 4.2 8B | [`ibm-granite/granite-4.2-8b`](https://huggingface.co/ibm-granite/granite-4.2-8b) | 8B (9B on the Hub) | 40 / 8 | ~18 GB |
 # MAGIC | Granite 4.2 30B | [`ibm-granite/granite-4.2-30b`](https://huggingface.co/ibm-granite/granite-4.2-30b) | 30B | 64 / 8 | ~58 GB |
 # MAGIC
-# MAGIC All three are dense decoder-only transformers (`GraniteForCausalLM`), Apache 2.0, with a 128K native context.
+# MAGIC FP8 options: [`granite-4.2-8b-fp8`](https://huggingface.co/ibm-granite/granite-4.2-8b-fp8) and
+# MAGIC [`granite-4.2-30b-fp8`](https://huggingface.co/ibm-granite/granite-4.2-30b-fp8) (compressed-tensors, ~half the weight
+# MAGIC memory). On A100, vLLM runs them as FP8 weights with bf16 compute.
+# MAGIC
+# MAGIC All of them are dense decoder-only transformers (`GraniteForCausalLM`), Apache 2.0, with a 128K native context.
 # MAGIC
 # MAGIC ### Requirements
 # MAGIC - **Azure Databricks** in a region with serverless GPU. A100 (`GPU_LARGE`) is the Azure GPU for
 # MAGIC   [custom LLM serving](https://learn.microsoft.com/en-us/azure/databricks/machine-learning/model-serving/serve-custom-llms#choose-a-gpu).
 # MAGIC   On AWS, set `WORKLOAD_TYPE` to `GPU_XLARGE` (H100) instead.
-# MAGIC - The **Custom LLM Serving for Databricks Model Serving** preview is enabled (workspace **Previews** page).
+# MAGIC - The **Serverless GPU compute** and **Custom LLM Serving for Databricks Model Serving** previews are enabled
+# MAGIC   (workspace **Previews** page).
 # MAGIC - Run this notebook on **AI Runtime** (serverless GPU) with the **Standard v6** environment. The next cell installs
 # MAGIC   pinned vLLM, transformers, and MLflow versions (the same pins as Databricks' Standard v6 starter notebooks).
 # MAGIC   Models must be logged from AI Runtime; a CPU-logged model fails to start on a GPU endpoint.
-# MAGIC - An **H100** notebook can smoke-test all three models locally. An **A10** (24 GB) notebook can only test the 3B,
-# MAGIC   so the notebook skips the local test for models that don't fit (it still logs and deploys them).
+# MAGIC - An **H100** notebook can smoke-test every model locally. An **A10** (24 GB) notebook tests only the models that
+# MAGIC   fit and skips the rest (they are still logged and deployed). Serverless A10s are virtual GPUs that don't expose
+# MAGIC   NVML clocks, so vLLM's FP8 kernel can't start on them; the notebook skips the local test in that case too.
 # MAGIC - `CREATE MODEL` on the target Unity Catalog schema.
 # MAGIC
 # MAGIC > **Cost:** each endpoint bills a dedicated A100 while it has a replica up. Custom LLM endpoints don't autoscale,

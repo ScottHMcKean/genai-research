@@ -96,6 +96,18 @@ changes apply only to usage after the change. Usage policies are in Public Previ
 
 ## 4. Dashboard
 
+**This repo's dashboard:** [`dashboards/serverless_ai_spend.lvdash.json`](dashboards/serverless_ai_spend.lvdash.json)
+covers all serverless and AI spend. It has global filters for date, workspace, domain, category, usage policy,
+billed identity, `project` / `env` / `cost_center` tags, endpoint, and requester, and three pages:
+- **Spend:** policy, identity, and resource breakdowns.
+- **Tokens & users:** from `system.serving.endpoint_usage` plus `system.ai_gateway.usage`.
+- **Dedicated endpoints:** $ against tracked tokens.
+
+Model Serving bills the endpoint creator, not the caller. For per-caller spend on custom endpoints, turn on
+**usage tracking** in the endpoint's AI Gateway settings. Callers can attribute traffic to an app with
+`usage_context`, e.g. `{"usage_context": {"application": "support-bot"}}`.
+
+
 Start with Databricks' **Model Serving cost dashboard**
 ([docs](https://docs.databricks.com/aws/en/admin/system-tables/model-serving-cost),
 [`.lvdash.json`](https://github.com/databricks-demos/dbdemos-notebooks/blob/141d6f9addeae3a39898b0f810d50b7370d5090c/product_demos/Unity-Catalog/uc-04-system-tables/_resources/dashboards/model-serving-cost.lvdash.json)).
