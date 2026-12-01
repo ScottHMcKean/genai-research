@@ -557,7 +557,16 @@ if RUN_DEPLOY:
         print("revision:", revision)
 
         if fits_locally(spec):
-            print("local smoke test:", local_smoke_test(spec, model_dir))
+            try:
+                print("local smoke test:", local_smoke_test(spec, model_dir))
+            except RuntimeError as e:
+                # Serverless notebook GPUs can be virtual (e.g. "A10-24Q") and don't report clocks through NVML.
+                # vLLM's FP8 weight-only kernel queries them while tuning, so it can't start here, but it runs on
+                # the endpoint's full GPU. Any other failure is real: stop.
+                if "NVMLError" not in str(e):
+                    raise
+                print("skipping local smoke test: this notebook's virtual GPU doesn't expose NVML clocks "
+                      "(needed by vLLM's FP8 kernel); the endpoint's A100 does")
         else:
             print("skipping local smoke test: weights don't fit on this notebook's GPU")
 
