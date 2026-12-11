@@ -1,0 +1,40 @@
+# Two jobs share the same parameters (see databricks.yml variables). Serverless: no cluster config.
+x-params: &params
+  - {name: catalog,         default: "${var.catalog}"}
+  - {name: schema,          default: "${var.schema}"}
+  - {name: source_table,    default: "${var.source_table}"}
+  - {name: trace_prefix,    default: "${var.trace_prefix}"}
+  - {name: experiment_path, default: "${var.experiment_path}"}
+  - {name: warehouse_id,    default: "${var.warehouse_id}"}
+  - {name: lookback_days,   default: "${var.lookback_days}"}
+
+resources:
+  jobs:
+    # Run by hand: first time, and after editing data/price_overrides.csv or upgrading LiteLLM.
+    litellm_mlflow_setup:
+      name: litellm-to-mlflow-setup
+      description: Binds the MLflow experiment, seeds the SCD2 price table, creates the mapping views.
+      parameters: *params
+      tasks:
+        - task_key: setup
+          notebook_task:
+            notebook_path: ../notebooks/00_setup.py
+
+    # The pipeline: insert-only load of new LiteLLM calls, then validation.
+    litellm_mlflow_load:
+      name: litellm-to-mlflow-load
+      description: Loads new LiteLLM calls into the MLflow experiment (insert-only), then validates.
+      max_concurrent_runs: 1        # overlapping runs could both insert the same new rows
+      schedule:
+        quartz_cron_expression: "0 0/15 * * * ?"   # every 15 minutes
+        timezone_id: UTC
+        pause_status: PAUSED                       # unpause once the first manual run looks right
+      parameters: *params
+      tasks:
+        - task_key: load_traces
+          notebook_task:
+            notebook_path: ../notebooks/01_load_traces.py
+        - task_key: validate
+          depends_on: [{task_key: load_traces}]
+          notebook_task:
+            notebook_path: ../notebooks/02_validate.py
