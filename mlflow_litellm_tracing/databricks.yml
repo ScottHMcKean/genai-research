@@ -1,0 +1,56 @@
+# Bundle: LiteLLM Zerobus traces -> MLflow experiment (Unity Catalog trace location).
+# Deploy:  databricks bundle deploy -t dev
+# Setup:   databricks bundle run litellm_mlflow_setup -t dev
+# Load:    databricks bundle run litellm_mlflow_load -t dev   (scheduled every 15 min once unpaused)
+bundle:
+  name: mlflow_litellm_tracing
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:
+    description: Catalog for the MLflow trace tables, price tables and mapping views
+    default: shm_shed
+  schema:
+    description: Schema for the MLflow trace tables, price tables and mapping views
+    default: ai_traces_test
+  source_table:
+    description: The LiteLLM Zerobus table to read (catalog.schema.table)
+    default: shm_shed.ai_traces_test.src_litellm_traces_real
+  trace_prefix:
+    description: Table prefix of the MLflow trace location (use one nothing else writes to)
+    default: litellm_mlflow
+  experiment_path:
+    description: MLflow experiment the traces appear in
+    default: /Users/${workspace.current_user.userName}/mlflow_litellm_tracing/litellm_traces
+  warehouse_id:
+    description: SQL warehouse MLflow uses to read Unity Catalog traces
+    default: 6f355b96726d2689
+  lookback_days:
+    description: Days of source rows each run scans (use a large value once to backfill)
+    default: "3"
+
+targets:
+  dev:
+    # shm-shed test workspace; source_table holds real LiteLLM Zerobus rows from mocked calls
+    mode: development
+    default: true
+    workspace:
+      host: https://adb-7405606509155742.2.azuredatabricks.net
+
+  # Example production target. Fill in the placeholders, then:
+  #   databricks bundle deploy -t prod
+  # prod:
+  #   mode: production
+  #   workspace:
+  #     host: https://<workspace-host>
+  #     root_path: /Workspace/Shared/.bundle/${bundle.name}/${bundle.target}
+  #   variables:
+  #     catalog: <catalog>
+  #     schema: <schema>
+  #     source_table: <catalog>.<schema>.litellm_traces
+  #     trace_prefix: litellm_mlflow
+  #     experiment_path: /Shared/litellm_traces
+  #     warehouse_id: <warehouse-id>
+  #     lookback_days: "3"
